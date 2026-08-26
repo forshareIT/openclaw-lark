@@ -26,6 +26,12 @@ vi.mock('../src/messaging/inbound/enrich', () => ({
   prefetchUserNames: vi.fn(),
   resolveMedia: (...a: unknown[]) => mockResolveMedia(...a),
   resolveQuotedContent: (...a: unknown[]) => mockResolveQuotedContent(...a),
+  resolveQuotedContext: async (...a: unknown[]) => {
+    const body = await mockResolveQuotedContent(...a);
+    return body ? { body, replyToId: 'reply', extraInboundFields: {} } : undefined;
+  },
+  resolvePrimaryForwardContext: vi.fn(),
+  boundCombinedStructuredContexts: (items: unknown[]) => items,
   substituteMediaPaths: vi.fn(),
 }));
 vi.mock('../src/messaging/inbound/gate', () => ({
@@ -36,6 +42,15 @@ vi.mock('../src/messaging/inbound/handler-registry', () => ({ injectInboundHandl
 vi.mock('../src/messaging/inbound/dispatch', () => ({ dispatchToAgent: vi.fn() }));
 vi.mock('../src/messaging/inbound/policy', () => ({
   resolveFeishuGroupConfig: vi.fn(),
+  resolveFeishuReplyContextConfig: vi.fn(() => ({
+    enabled: true,
+    maxChars: 5000,
+    perMessageMaxChars: 1800,
+    structuredMaxChars: 16000,
+    maxItems: 50,
+    structuredForward: true,
+    retrieval: 'on-truncation',
+  })),
   resolveFeishuOrdinaryGroupTopicReply: vi.fn().mockResolvedValue(false),
   resolveFeishuTopicId: vi.fn(({ threadId, rootId }) => threadId ?? rootId),
   isKnownFeishuOrdinaryGroupTopicRoot: vi.fn().mockReturnValue(false),

@@ -28,7 +28,7 @@ import type { LarkAccount } from '../../core/types';
 import { getMessageFeishu } from '../outbound/fetch';
 import type { PermissionError } from './permission';
 import { PERMISSION_ERROR_COOLDOWN_MS, permissionErrorNotifiedAt } from './permission';
-import { batchResolveUserNames, getUserNameCache, resolveBotName, resolveUserName  } from './user-name-cache';
+import { batchResolveUserNames, getUserNameCache, resolveBotName, resolveUserName } from './user-name-cache';
 import { buildFeishuMediaPayload, downloadResources } from './media-resolver';
 
 // ---------------------------------------------------------------------------
@@ -234,50 +234,9 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// ---------------------------------------------------------------------------
-// Phase 2b: Quoted / replied-to message (text context)
-// ---------------------------------------------------------------------------
-
-/**
- * Fetch the text content of the message that the user replied to.
- *
- * If the quoted message is itself a merge_forward, its sub-messages are
- * fetched and formatted as a single text block.
- *
- * Returns `"senderName: content"` when the sender name is available so
- * the AI knows who originally wrote the quoted message.
- */
-export async function resolveQuotedContent(params: {
-  ctx: MessageContext;
-  /** account 级别的 ClawdbotConfig（channels.feishu 已替换为 per-account 合并后的配置） */
-  accountScopedCfg: ClawdbotConfig;
-  account: LarkAccount;
-  log: (...args: unknown[]) => void;
-}): Promise<string | undefined> {
-  const { ctx, accountScopedCfg, account, log } = params;
-
-  if (!ctx.parentId) return undefined;
-
-  try {
-    const quotedMsg = await getMessageFeishu({
-      cfg: accountScopedCfg,
-      messageId: ctx.parentId,
-      accountId: account.accountId,
-      expandForward: true,
-    });
-    if (!quotedMsg) return undefined;
-
-    log(`feishu[${account.accountId}]: fetched quoted message: ${quotedMsg.content?.slice(0, 100)}`);
-
-    // Build quoted text with message_id prefix so AI can correlate
-    // file_key / image_key with the source message for resource download.
-    const prefix = `[message_id=${ctx.parentId}]`;
-    if (quotedMsg.senderName) {
-      return `${prefix} ${quotedMsg.senderName}: ${quotedMsg.content}`;
-    }
-    return `${prefix} ${quotedMsg.content}`;
-  } catch (err) {
-    log(`feishu[${account.accountId}]: failed to fetch quoted message: ${String(err)}`);
-    return undefined;
-  }
-}
+export {
+  boundCombinedStructuredContexts,
+  resolvePrimaryForwardContext,
+  resolveQuotedContext,
+  resolveQuotedContent,
+} from './structured-context';

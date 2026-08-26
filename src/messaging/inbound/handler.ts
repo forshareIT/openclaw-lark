@@ -30,9 +30,11 @@ import { threadScopedKey } from '../../channel/chat-queue';
 import { sendMessageFeishu } from '../outbound/send';
 import { parseMessageEvent } from './parse';
 import {
+  boundCombinedStructuredContexts,
   prefetchUserNames,
   resolveMedia,
-  resolveQuotedContent,
+  resolvePrimaryForwardContext,
+  resolveQuotedContext,
   resolveSenderInfo,
   substituteMediaPaths,
 } from './enrich';
@@ -44,6 +46,7 @@ import {
   rememberFeishuOrdinaryGroupTopicRoot,
   resolveFeishuGroupConfig,
   resolveFeishuOrdinaryGroupTopicReply,
+  resolveFeishuReplyContextConfig,
   resolveFeishuTopicId,
   splitLegacyGroupAllowFrom,
 } from './policy';
@@ -139,6 +142,11 @@ export async function handleFeishuMessage(params: {
   const isGroup = ctx.chatType === 'group';
   const groupConfig = isGroup ? resolveFeishuGroupConfig({ cfg: accountFeishuCfg, groupId: ctx.chatId }) : undefined;
   const defaultGroupConfig = isGroup ? accountFeishuCfg?.groups?.['*'] : undefined;
+  const replyContextConfig = resolveFeishuReplyContextConfig({
+    groupConfig,
+    defaultConfig: defaultGroupConfig,
+    accountFeishuCfg,
+  });
   const topicReply =
     isGroup &&
     (typeof topicRouting?.enabled === 'boolean'
@@ -265,20 +273,62 @@ export async function handleFeishuMessage(params: {
   // 6. Batch pre-warm user name cache (sender + mentions)
   await prefetchUserNames({ ctx, account, log });
 
-  // 7. Enrich (heavyweight, after gate — parallel where possible)
-  const enrichParams = { ctx, accountScopedCfg, account, log };
-  const [mediaResult, quotedContent] = await Promise.all([
+  const primaryMayCarryStructuredContext =
+    replyContextConfig.enabled &&
+    replyContextConfig.structuredForward &&
+    (Boolean(ctx.forwardedEntries?.length) ||
+      (ctx.contentType === 'merge_forward' && ctx.forwardSourceComplete === false));
+  const enrichParams = {
+    ctx,
+    accountScopedCfg,
+    account,
+    log,
+    replyContextConfig,
+    forceRetrieval: primaryMayCarryStructuredContext,
+  };
+  const [mediaResult, quotedContext] = await Promise.all([
     resolveMedia(enrichParams),
-    resolveQuotedContent(enrichParams),
+    resolveQuotedContext(enrichParams),
   ]);
 
-  // 7b. Replace Feishu file-key placeholders in content with local
-  //     file paths so the SDK can detect images for native vision and
-  //     the AI receives meaningful file references.
   if (mediaResult.mediaList.length > 0) {
     ctx = {
       ...ctx,
       content: substituteMediaPaths(ctx.content, mediaResult.mediaList),
+    };
+  }
+
+  const primaryForwardContext = resolvePrimaryForwardContext({
+    ctx,
+    account,
+    replyContextConfig,
+    forceRetrieval: Boolean(
+      (quotedContext?.extraInboundFields as Record<string, unknown> | undefined)?.UntrustedStructuredContext,
+    ),
+  });
+  if (primaryForwardContext) ctx = { ...ctx, content: primaryForwardContext.body };
+
+  const quotedFields = quotedContext?.extraInboundFields as Record<string, unknown> | undefined;
+  const primaryFields = primaryForwardContext?.extraInboundFields as Record<string, unknown> | undefined;
+  let extraInboundFields: Record<string, unknown> | undefined;
+  if (quotedFields || primaryFields) {
+    const quotedStructured = Array.isArray(quotedFields?.UntrustedStructuredContext)
+      ? quotedFields.UntrustedStructuredContext
+      : [];
+    const primaryStructured = Array.isArray(primaryFields?.UntrustedStructuredContext)
+      ? primaryFields.UntrustedStructuredContext
+      : [];
+    extraInboundFields = {
+      ...primaryFields,
+      ...quotedFields,
+      ...(quotedStructured.length > 0 || primaryStructured.length > 0
+        ? {
+            UntrustedStructuredContext: boundCombinedStructuredContexts(
+              [...quotedStructured, ...primaryStructured],
+              replyContextConfig.structuredMaxChars,
+            ),
+          }
+        : {}),
     };
   }
 
@@ -394,7 +444,8 @@ export async function handleFeishuMessage(params: {
       ctx,
       permissionError,
       mediaPayload: mediaResult.payload,
-      quotedContent,
+      quotedContent: quotedContext?.body,
+      extraInboundFields,
       account,
       accountScopedCfg,
       runtime,

@@ -17,6 +17,9 @@ import { larkLogger } from '../../core/lark-logger';
 const log = larkLogger('shared/message-lookup');
 import { createBatchResolveNames, getUserNameCache } from '../inbound/user-name-cache';
 import { getLarkAccount } from '../../core/accounts';
+import { createFetchSubMessages } from '../inbound/parse-io';
+import type { ForwardedMessageEntry } from '../converters/types';
+import type { ResourceDescriptor } from '../types';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -45,6 +48,10 @@ export interface FeishuMessageInfo {
   contentType: string;
   /** Unix-millisecond timestamp of when the message was created. */
   createTime?: number;
+  resources: ResourceDescriptor[];
+  forwardedEntries?: ForwardedMessageEntry[];
+  forwardSourceComplete?: boolean;
+  rootId?: string;
   /** Thread ID if the message belongs to a thread (omt_xxx format). */
   threadId?: string;
 }
@@ -94,25 +101,18 @@ export async function getMessageFeishu(params: {
       return null;
     }
 
+    let forwardSourceComplete = true;
     const expandCtx = expandForward
       ? {
           cfg,
           accountId,
-          fetchSubMessages: async (msgId: string) => {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const res = await (larkClient.sdk as any).request({
-              method: 'GET',
-              url: `/open-apis/im/v1/messages/${msgId}`,
-              params: { user_id_type: 'open_id', card_msg_content_type: 'raw_card_content' },
-            });
-            if (res?.code !== 0) {
-              throw new Error(`API error: code=${res?.code} msg=${res?.msg}`);
-            }
-            return res?.data?.items ?? [];
-          },
+          fetchSubMessages: createFetchSubMessages(larkClient, () => {
+            forwardSourceComplete = false;
+          }),
           batchResolveNames: createBatchResolveNames(getLarkAccount(cfg, accountId), (...args: unknown[]) =>
             log.info(args.map(String).join(' ')),
           ),
+          isForwardSourceComplete: () => forwardSourceComplete,
         }
       : undefined;
     return await parseMessageItem(items[0], messageId, expandCtx);
@@ -143,6 +143,7 @@ async function parseMessageItem(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     fetchSubMessages?: (messageId: string) => Promise<any[]>;
     batchResolveNames?: (openIds: string[]) => Promise<void>;
+    isForwardSourceComplete?: () => boolean;
   },
 ): Promise<FeishuMessageInfo> {
   const msgType: string = msg.msg_type ?? 'text';
@@ -157,7 +158,20 @@ async function parseMessageItem(
     fetchSubMessages: expandCtx?.fetchSubMessages,
     batchResolveNames: expandCtx?.batchResolveNames,
   };
-  const { content } = await convertMessageContent(rawContent, msgType, ctx);
+  let converted;
+  try {
+    converted = await convertMessageContent(rawContent, msgType, ctx);
+  } catch (error) {
+    if (msgType !== 'merge_forward') throw error;
+    log.warn(`getMessageFeishu: merge_forward expansion failed for ${messageId}; preserving incomplete manifest`);
+    converted = {
+      content: '<forwarded_messages/>',
+      resources: [],
+      forwardedEntries: [],
+      forwardSourceComplete: false,
+    };
+  }
+  const { content, resources, forwardedEntries } = converted;
 
   const senderId: string | undefined = msg.sender?.id ?? undefined;
   const senderType: string | undefined = msg.sender?.sender_type ?? undefined;
@@ -172,7 +186,12 @@ async function parseMessageItem(
     senderType,
     content,
     contentType: msgType,
+    resources: resources ?? [],
+    forwardedEntries,
+    forwardSourceComplete:
+      (expandCtx?.isForwardSourceComplete?.() ?? true) && converted.forwardSourceComplete !== false,
     createTime: msg.create_time ? parseInt(String(msg.create_time), 10) : undefined,
+    rootId: msg.root_id || undefined,
     threadId: msg.thread_id || undefined,
   };
 }

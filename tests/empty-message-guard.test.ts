@@ -27,6 +27,12 @@ vi.mock('../src/messaging/inbound/enrich', () => ({
   prefetchUserNames: (...args: unknown[]) => mockPrefetchUserNames(...args),
   resolveMedia: (...args: unknown[]) => mockResolveMedia(...args),
   resolveQuotedContent: (...args: unknown[]) => mockResolveQuotedContent(...args),
+  resolveQuotedContext: async (...args: unknown[]) => {
+    const body = await mockResolveQuotedContent(...args);
+    return body ? { body, replyToId: 'reply', extraInboundFields: {} } : undefined;
+  },
+  resolvePrimaryForwardContext: vi.fn(),
+  boundCombinedStructuredContexts: (items: unknown[]) => items,
   substituteMediaPaths: (...args: unknown[]) => mockSubstituteMediaPaths(...args),
 }));
 
@@ -45,6 +51,15 @@ vi.mock('../src/messaging/inbound/dispatch', () => ({
 
 vi.mock('../src/messaging/inbound/policy', () => ({
   resolveFeishuGroupConfig: vi.fn(),
+  resolveFeishuReplyContextConfig: vi.fn(() => ({
+    enabled: true,
+    maxChars: 5000,
+    perMessageMaxChars: 1800,
+    structuredMaxChars: 16000,
+    maxItems: 50,
+    structuredForward: true,
+    retrieval: 'on-truncation',
+  })),
   splitLegacyGroupAllowFrom: vi.fn().mockReturnValue({ senderAllowFrom: [] }),
 }));
 

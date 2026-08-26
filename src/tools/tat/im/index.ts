@@ -8,6 +8,7 @@
 
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk';
 import { registerFeishuImBotImageTool } from './resource';
+import { registerLarkForwardContextTool } from './forward-context';
 
 /**
  * 注册所有 IM 工具
@@ -16,6 +17,9 @@ import { registerFeishuImBotImageTool } from './resource';
  * 其功能由 ChannelMessageActionAdapter (actions.ts) 的 react/delete action 统一覆盖。
  */
 export function registerFeishuImTools(api: OpenClawPluginApi): void {
+  if (registerLarkForwardContextTool(api)) {
+    api.logger.debug?.('feishu_im: Registered lark_forward_context');
+  }
   if (registerFeishuImBotImageTool(api)) {
     api.logger.debug?.('feishu_im: Registered feishu_im_bot_image');
   }

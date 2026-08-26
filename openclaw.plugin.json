@@ -51,6 +51,7 @@
       "feishu_wiki_space",
       "feishu_wiki_space_node",
       "feishu_task_section",
+      "lark_forward_context",
       "feishu_ask_user_question"
     ]
   },
