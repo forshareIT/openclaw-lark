@@ -18,10 +18,7 @@
 
 import type { ClawdbotConfig, RuntimeEnv } from 'openclaw/plugin-sdk';
 import type { HistoryEntry } from 'openclaw/plugin-sdk/reply-history';
-import {
-  DEFAULT_GROUP_HISTORY_LIMIT,
-  recordPendingHistoryEntryIfEnabled,
-} from 'openclaw/plugin-sdk/reply-history';
+import { DEFAULT_GROUP_HISTORY_LIMIT, recordPendingHistoryEntryIfEnabled } from 'openclaw/plugin-sdk/reply-history';
 import { resolveSenderCommandAuthorization } from 'openclaw/plugin-sdk/command-auth';
 import { isNormalizedSenderAllowed } from 'openclaw/plugin-sdk/allow-from';
 import type { FeishuMessageEvent } from '../types';
@@ -42,7 +39,14 @@ import {
 import { type GateResult, checkMessageGate, readFeishuAllowFromStore } from './gate';
 import { injectInboundHandler } from './handler-registry';
 import { dispatchToAgent } from './dispatch';
-import { resolveFeishuGroupConfig, splitLegacyGroupAllowFrom } from './policy';
+import {
+  isKnownFeishuOrdinaryGroupTopicRoot,
+  rememberFeishuOrdinaryGroupTopicRoot,
+  resolveFeishuGroupConfig,
+  resolveFeishuOrdinaryGroupTopicReply,
+  resolveFeishuTopicId,
+  splitLegacyGroupAllowFrom,
+} from './policy';
 import { recordMention, recordSender } from './mention-registry';
 import { noteBotTurnAndCheck, resetBotLoop } from './bot-loop-guard';
 
@@ -74,6 +78,8 @@ export async function handleFeishuMessage(params: {
   cardActionGate?: boolean;
   /** When true, skip the typing indicator for this dispatch (e.g. reactions). */
   skipTyping?: boolean;
+  /** Pre-resolved ordinary-group topic routing from the queue ingress. */
+  topicRouting?: { enabled: boolean; topicId?: string };
 }): Promise<void> {
   const {
     cfg,
@@ -86,6 +92,7 @@ export async function handleFeishuMessage(params: {
     forceMention,
     cardActionGate,
     skipTyping,
+    topicRouting,
   } = params;
 
   // 1. Account resolution
@@ -126,6 +133,44 @@ export async function handleFeishuMessage(params: {
     log(`feishu[${account.accountId}]: drop self-echo message ${ctx.messageId}`);
     return;
   }
+
+  // Resolve ordinary-group topic routing before gate/history handling so every
+  // stage uses one canonical root for queue, session state and replies.
+  const isGroup = ctx.chatType === 'group';
+  const groupConfig = isGroup ? resolveFeishuGroupConfig({ cfg: accountFeishuCfg, groupId: ctx.chatId }) : undefined;
+  const defaultGroupConfig = isGroup ? accountFeishuCfg?.groups?.['*'] : undefined;
+  const topicReply =
+    isGroup &&
+    (typeof topicRouting?.enabled === 'boolean'
+      ? topicRouting.enabled
+      : await resolveFeishuOrdinaryGroupTopicReply({
+          cfg,
+          chatId: ctx.chatId,
+          accountId: account.accountId,
+          groupConfig,
+          defaultConfig: defaultGroupConfig,
+          accountFeishuCfg,
+        }));
+  const knownTopicRoot = Boolean(
+    topicReply &&
+    ctx.rootId &&
+    isKnownFeishuOrdinaryGroupTopicRoot({
+      accountId: account.accountId,
+      chatId: ctx.chatId,
+      topicId: ctx.rootId,
+    }),
+  );
+  const topicId = topicReply
+    ? topicRouting?.topicId ||
+      resolveFeishuTopicId({
+        topicReply,
+        rootId: ctx.rootId,
+        threadId: ctx.threadId,
+        messageId: ctx.messageId,
+        seedFromMessageId: !ctx.threadId && !knownTopicRoot,
+      })
+    : undefined;
+  if (topicReply && topicId) ctx = { ...ctx, threadId: topicId };
 
   // 3. Early reject: skip empty-text messages with no media resources.
   //    OpenClaw 2026.4.29 adds a core-side guard for this (##74634), but
@@ -209,6 +254,14 @@ export async function handleFeishuMessage(params: {
     return;
   }
 
+  if (topicReply && topicId) {
+    rememberFeishuOrdinaryGroupTopicRoot({
+      accountId: account.accountId,
+      chatId: ctx.chatId,
+      topicId,
+    });
+  }
+
   // 6. Batch pre-warm user name cache (sender + mentions)
   await prefetchUserNames({ ctx, account, log });
 
@@ -231,13 +284,7 @@ export async function handleFeishuMessage(params: {
 
   // 8. Compute commandAuthorized via SDK access group command gating
   const core = LarkClient.runtime;
-  const isGroup = ctx.chatType === 'group';
   const dmPolicy = accountFeishuCfg?.dmPolicy ?? 'pairing';
-
-  // Resolve per-group config early — shared by both command authorization
-  // and dispatch (step 8).
-  const groupConfig = isGroup ? resolveFeishuGroupConfig({ cfg: accountFeishuCfg, groupId: ctx.chatId }) : undefined;
-  const defaultGroupConfig = isGroup ? accountFeishuCfg?.groups?.['*'] : undefined;
 
   // Build the sender allowlist for command authorization in group context.
   // Excludes legacy oc_xxx chat-id entries (group admission, not sender identity).
@@ -314,12 +361,10 @@ export async function handleFeishuMessage(params: {
           // notice in its own language (same mechanism as /help, /doctor).
           // replyInThread precedence matches dispatch (group > default > account).
           const replyInThreadCfg =
-            groupConfig?.replyInThread ??
-            defaultGroupConfig?.replyInThread ??
-            account.config?.replyInThread;
+            groupConfig?.replyInThread ?? defaultGroupConfig?.replyInThread ?? account.config?.replyInThread;
           const inThread =
             Boolean(ctx.threadId) &&
-            (account.config?.threadSession === true || replyInThreadCfg === true);
+            (topicReply || account.config?.threadSession === true || replyInThreadCfg === true);
           await sendMessageFeishu({
             cfg: accountScopedCfg,
             to: ctx.chatId,
@@ -359,6 +404,8 @@ export async function handleFeishuMessage(params: {
       commandAuthorized,
       groupConfig,
       defaultGroupConfig,
+      topicReply,
+      topicId,
       skipTyping,
       botOpenId,
     });

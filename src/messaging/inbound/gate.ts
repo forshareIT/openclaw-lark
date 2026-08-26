@@ -26,7 +26,7 @@
 import type { ClawdbotConfig } from 'openclaw/plugin-sdk';
 import type { HistoryEntry } from 'openclaw/plugin-sdk/reply-history';
 import type { MessageContext } from '../types';
-import type { FeishuConfig, FeishuGroupConfig, LarkAccount  } from '../../core/types';
+import type { FeishuConfig, FeishuGroupConfig, LarkAccount } from '../../core/types';
 import { LarkClient } from '../../core/lark-client';
 import {
   isFeishuGroupAllowed,
@@ -72,10 +72,33 @@ export function resolveAllowBots(params: {
   accountFeishuCfg?: FeishuConfig;
 }): boolean | 'mentions' {
   return (
-    params.groupConfig?.allowBots ??
-    params.defaultConfig?.allowBots ??
-    params.accountFeishuCfg?.allowBots ??
-    'mentions'
+    params.groupConfig?.allowBots ?? params.defaultConfig?.allowBots ?? params.accountFeishuCfg?.allowBots ?? 'mentions'
+  );
+}
+
+export function resolveAllowBotFrom(params: {
+  groupConfig?: FeishuGroupConfig;
+  defaultConfig?: FeishuGroupConfig;
+  accountFeishuCfg?: FeishuConfig;
+}): string[] {
+  return (
+    params.groupConfig?.allowBotFrom ??
+    params.defaultConfig?.allowBotFrom ??
+    params.accountFeishuCfg?.allowBotFrom ??
+    []
+  );
+}
+
+export function resolveAllowBotMessageTypes(params: {
+  groupConfig?: FeishuGroupConfig;
+  defaultConfig?: FeishuGroupConfig;
+  accountFeishuCfg?: FeishuConfig;
+}): string[] {
+  return (
+    params.groupConfig?.allowBotMessageTypes ??
+    params.defaultConfig?.allowBotMessageTypes ??
+    params.accountFeishuCfg?.allowBotMessageTypes ??
+    []
   );
 }
 
@@ -287,15 +310,37 @@ function checkBotSenderGate(params: {
 
   // 3. allowBots === false → drop
   if (allowBots === false) {
-    log(
-      `feishu[${account.accountId}]: drop bot sender ${ctx.senderId} in ${ctx.chatId} (allowBots=false)`,
-    );
+    log(`feishu[${account.accountId}]: drop bot sender ${ctx.senderId} in ${ctx.chatId} (allowBots=false)`);
     return { allowed: false, reason: 'bot_sender_disabled' };
+  }
+
+  const allowBotFrom = resolveAllowBotFrom({ groupConfig, defaultConfig, accountFeishuCfg });
+  const botAllowlistConfigured = isGroup && allowBotFrom.length > 0;
+  const botAllowlisted =
+    botAllowlistConfigured &&
+    (allowBotFrom.includes(ctx.senderId) || (Boolean(ctx.senderAppId) && allowBotFrom.includes(ctx.senderAppId!)));
+
+  if (botAllowlistConfigured && !botAllowlisted) {
+    log(`feishu[${account.accountId}]: drop bot sender ${ctx.senderId} in ${ctx.chatId} (allowBotFrom)`);
+    return { allowed: false, reason: 'bot_sender_not_allowed' };
+  }
+
+  const allowBotMessageTypes = resolveAllowBotMessageTypes({
+    groupConfig,
+    defaultConfig,
+    accountFeishuCfg,
+  });
+  if (isGroup && allowBotMessageTypes.length > 0 && !allowBotMessageTypes.includes(ctx.contentType)) {
+    log(
+      `feishu[${account.accountId}]: drop bot sender ${ctx.senderId} in ${ctx.chatId} ` +
+        `(message_type=${ctx.contentType || 'unknown'})`,
+    );
+    return { allowed: false, reason: 'bot_message_type_not_allowed' };
   }
 
   // 4. allowBots === 'mentions' + bot not mentioned → drop (group only;
   //    DMs have no @-mention concept, so mention-mode is a pass-through there).
-  if (isGroup && allowBots === 'mentions' && !mentionedBot(ctx)) {
+  if (isGroup && !botAllowlisted && allowBots === 'mentions' && !mentionedBot(ctx)) {
     log(
       `feishu[${account.accountId}]: drop bot sender ${ctx.senderId} in ${ctx.chatId} (allowBots=mentions, not mentioned)`,
     );
@@ -313,13 +358,9 @@ function checkBotSenderGate(params: {
   //    requirement would silently negate `allowBots=true` in most configs.
   if (isGroup) {
     const requireMention =
-      groupConfig?.requireMention ??
-      defaultConfig?.requireMention ??
-      accountFeishuCfg?.requireMention;
-    if (requireMention === true && !mentionedBot(ctx)) {
-      log(
-        `feishu[${account.accountId}]: drop bot sender ${ctx.senderId} (no_mention)`,
-      );
+      groupConfig?.requireMention ?? defaultConfig?.requireMention ?? accountFeishuCfg?.requireMention;
+    if (!botAllowlisted && requireMention === true && !mentionedBot(ctx)) {
+      log(`feishu[${account.accountId}]: drop bot sender ${ctx.senderId} (no_mention)`);
       // Intentionally NO historyEntry — bot messages never enter chat history.
       return { allowed: false, reason: 'no_mention' };
     }

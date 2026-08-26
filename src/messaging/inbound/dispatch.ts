@@ -14,16 +14,17 @@
  * - dispatch-commands.ts — system command & permission notification
  */
 
-import type { ClawdbotConfig, RuntimeEnv  } from 'openclaw/plugin-sdk';
+import type { ClawdbotConfig, RuntimeEnv } from 'openclaw/plugin-sdk';
 import type { HistoryEntry } from 'openclaw/plugin-sdk/reply-history';
 import { clearHistoryEntriesIfEnabled } from 'openclaw/plugin-sdk/reply-history';
 import type { MessageContext } from '../types';
-import type { FeishuGroupConfig, LarkAccount  } from '../../core/types';
+import type { FeishuGroupConfig, LarkAccount } from '../../core/types';
 import { larkLogger } from '../../core/lark-logger';
 import { ticketElapsed } from '../../core/lark-ticket';
 import { createFeishuReplyDispatcher } from '../../card/reply-dispatcher';
 import {
   buildQueueKey,
+  isRecalledMessageOrTopic,
   registerActiveDispatcher,
   threadScopedKey,
   unregisterActiveDispatcher,
@@ -57,10 +58,16 @@ import {
   buildMessageBody,
 } from './dispatch-builders';
 import { getSentinelStore } from './sentinel-store';
-import { type DispatchContext, buildDispatchContext, resolveThreadSessionKey } from './dispatch-context';
+import {
+  type DispatchContext,
+  buildDispatchContext,
+  enqueueDispatchSystemEvent,
+  resolveThreadSessionKey,
+} from './dispatch-context';
 import type { PermissionError } from './permission';
 import { mentionedBot } from './mention';
 import { resolveRespondToMentionAll } from './gate';
+import { resolveFeishuOrdinaryGroupTopicReply, resolveFeishuTopicId } from './policy';
 
 const log = larkLogger('inbound/dispatch');
 
@@ -188,9 +195,7 @@ async function dispatchSyntheticMessage(
         }
 
         if (info.kind === 'final') {
-          dc.log(
-            `feishu[${dc.account.accountId}]: synthetic final payload dropped (target=${dc.ctx.chatId})`,
-          );
+          dc.log(`feishu[${dc.account.accountId}]: synthetic final payload dropped (target=${dc.ctx.chatId})`);
         }
       },
       onSkip: (_payload, info) => {
@@ -262,6 +267,22 @@ async function dispatchNormalMessage(
     clearToolUseTraceRun(effectiveSessionKey);
   }
 
+  if (
+    isRecalledMessageOrTopic({
+      accountId: dc.account.accountId,
+      chatId: dc.ctx.chatId,
+      messageId: dc.ctx.messageId,
+      sourceMessageId: dc.ctx.messageId,
+      rootMessageId: dc.ctx.rootId,
+      threadId: dc.ctx.threadId,
+    })
+  ) {
+    dc.log(
+      'feishu[' + dc.account.accountId + ']: source message/topic was recalled before agent dispatch; dropping turn',
+    );
+    return;
+  }
+
   const { dispatcher, replyOptions, markDispatchIdle, markFullyComplete, abortCard } = createFeishuReplyDispatcher({
     cfg: dc.accountScopedCfg,
     agentId: dc.route.agentId,
@@ -283,7 +304,21 @@ async function dispatchNormalMessage(
   // Register the active dispatcher so the monitor abort fast-path can
   // terminate the streaming card before this task completes.
   const queueKey = buildQueueKey(dc.account.accountId, dc.ctx.chatId, dc.ctx.threadId);
-  registerActiveDispatcher(queueKey, { abortCard, abortController });
+  const activeEntry = {
+    accountId: dc.account.accountId,
+    chatId: dc.ctx.chatId,
+    sourceMessageId: dc.ctx.messageId,
+    rootMessageId: dc.ctx.rootId,
+    threadId: dc.ctx.threadId,
+    abortCard,
+    abortController,
+  };
+  if (!registerActiveDispatcher(queueKey, activeEntry)) {
+    dc.log(
+      'feishu[' + dc.account.accountId + ']: source message/topic was recalled during dispatcher setup; dropping turn',
+    );
+    return;
+  }
 
   dc.log(`feishu[${dc.account.accountId}]: dispatching to agent (session=${effectiveSessionKey})`);
   log.info(`dispatching to agent (session=${effectiveSessionKey})`);
@@ -336,7 +371,7 @@ async function dispatchNormalMessage(
     dc.log(`feishu[${dc.account.accountId}]: dispatch complete (queuedFinal=${queuedFinal}, replies=${counts.final})`);
     log.info(`dispatch complete (replies=${counts.final}, elapsed=${ticketElapsed()}ms)`);
   } finally {
-    unregisterActiveDispatcher(queueKey);
+    unregisterActiveDispatcher(queueKey, activeEntry);
   }
 }
 
@@ -369,11 +404,37 @@ export async function dispatchToAgent(params: {
   groupConfig?: FeishuGroupConfig;
   /** Default group configuration from the "*" wildcard entry. */
   defaultGroupConfig?: FeishuGroupConfig;
+  topicReply?: boolean;
+  topicId?: string;
   /** When true, the reply dispatcher skips typing indicators. */
   skipTyping?: boolean;
   /** The receiving bot's own open_id, used for self-identity injection. */
   botOpenId?: string;
 }): Promise<void> {
+  const topicReply =
+    typeof params.topicReply === 'boolean'
+      ? params.topicReply
+      : params.ctx.chatType === 'group' &&
+        (await resolveFeishuOrdinaryGroupTopicReply({
+          cfg: params.accountScopedCfg,
+          chatId: params.ctx.chatId,
+          accountId: params.account.accountId,
+          groupConfig: params.groupConfig,
+          defaultConfig: params.defaultGroupConfig,
+          accountFeishuCfg: params.account.config,
+        }));
+  const topicId =
+    params.topicId ||
+    resolveFeishuTopicId({
+      topicReply,
+      rootId: params.ctx.rootId,
+      threadId: params.ctx.threadId,
+      messageId: params.ctx.messageId,
+    });
+  if (topicReply && topicId) {
+    params = { ...params, ctx: { ...params.ctx, threadId: topicId } };
+  }
+
   // 1. Derive shared context (including route resolution + system event)
   const dc = buildDispatchContext(params);
 
@@ -381,21 +442,24 @@ export async function dispatchToAgent(params: {
   //     and bot-peer suppression for bot→bot group scenarios (#32980).
   //     See src/messaging/inbound/bot-content.ts for the full rationale.
   const replyInThreadConfig =
-    params.groupConfig?.replyInThread ??
+    (topicReply || params.groupConfig?.replyInThread) ??
     params.defaultGroupConfig?.replyInThread ??
     dc.account.config?.replyInThread;
   const routing = await resolveFeishuReplyRouting(dc, { replyInThreadConfig });
 
   // 1b. Resolve thread session isolation (async: may query group info API)
   if (dc.isThread && dc.ctx.threadId) {
-    dc.threadSessionKey = await resolveThreadSessionKey({
-      accountScopedCfg: dc.accountScopedCfg,
-      account: dc.account,
-      chatId: dc.ctx.chatId,
-      threadId: dc.ctx.threadId,
-      baseSessionKey: dc.route.sessionKey,
-    });
+    dc.threadSessionKey = topicReply
+      ? threadScopedKey(dc.route.sessionKey, dc.ctx.threadId)
+      : await resolveThreadSessionKey({
+          accountScopedCfg: dc.accountScopedCfg,
+          account: dc.account,
+          chatId: dc.ctx.chatId,
+          threadId: dc.ctx.threadId,
+          baseSessionKey: dc.route.sessionKey,
+        });
   }
+  enqueueDispatchSystemEvent(dc);
 
   // Consume any pending mention sentinels for this thread. Take and
   // delete is one shot per inbound — capture once, hand to both body
@@ -557,8 +621,8 @@ export async function dispatchToAgent(params: {
   // 8. Dispatch: system command vs. normal message
   //    Comment targets always go to normal dispatch — system command
   //    delivery uses sendMessageFeishu which can't reach comment threads.
-  const isCommand = !isCommentFlow &&
-    dc.core.channel.commands.isControlCommandMessage(params.ctx.content, params.accountScopedCfg);
+  const isCommand =
+    !isCommentFlow && dc.core.channel.commands.isControlCommandMessage(params.ctx.content, params.accountScopedCfg);
 
   // Resolve per-group skill filter (per-group > default "*")
   const skillFilter = dc.isGroup ? (params.groupConfig?.skills ?? params.defaultGroupConfig?.skills) : undefined;

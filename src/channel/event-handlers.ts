@@ -30,7 +30,22 @@ import { handleAskUserAction } from '../tools/ask-user-question';
 import { dispatchSyntheticTextMessage } from '../messaging/inbound/synthetic-message';
 import { getChatInfo } from '../core/chat-info-cache';
 import { getMessageFeishu } from '../messaging/shared/message-lookup';
-import { buildQueueKey, enqueueFeishuChatTask, getActiveDispatcher, hasActiveTask } from './chat-queue';
+import { getLarkAccount } from '../core/accounts';
+import {
+  isKnownFeishuOrdinaryGroupTopicRoot,
+  resolveFeishuGroupConfig,
+  resolveFeishuOrdinaryGroupTopicReply,
+  resolveFeishuTopicId,
+} from '../messaging/inbound/policy';
+import {
+  buildQueueKey,
+  cancelActiveDispatchersForRecall,
+  enqueueFeishuChatTask,
+  getActiveDispatcher,
+  hasActiveTask,
+  isRecalledMessageOrTopic,
+  recordRecalledMessage,
+} from './chat-queue';
 import { extractRawTextFromEvent, isLikelyAbortText } from './abort-detect';
 import type { MonitorContext } from './types';
 import { dispatchFeishuPluginInteractiveHandler } from './interactive-dispatch';
@@ -68,6 +83,26 @@ function isEventOwnershipValid(ctx: MonitorContext, data: unknown): boolean {
   return true;
 }
 
+export async function handleMessageRecalledEvent(ctx: MonitorContext, data: unknown): Promise<void> {
+  if (!isEventOwnershipValid(ctx, data)) return;
+  const raw = data as {
+    event?: { message_id?: string; chat_id?: string; message?: { message_id?: string; chat_id?: string } };
+    message_id?: string;
+    chat_id?: string;
+    message?: { message_id?: string; chat_id?: string };
+  };
+  const event = raw.event && typeof raw.event === 'object' ? raw.event : raw;
+  const messageId = event.message_id ?? event.message?.message_id;
+  const chatId = event.chat_id ?? event.message?.chat_id;
+  if (!messageId || !chatId) {
+    ctx.error(`feishu[${ctx.accountId}]: recalled message event missing message_id/chat_id`);
+    return;
+  }
+  recordRecalledMessage({ accountId: ctx.accountId, chatId, messageId });
+  const cancelled = cancelActiveDispatchersForRecall({ accountId: ctx.accountId, chatId, messageId });
+  ctx.log(`feishu[${ctx.accountId}]: recalled message ${messageId} in chat ${chatId}; cancelled=${cancelled}`);
+}
+
 // ---------------------------------------------------------------------------
 // Message handler
 // ---------------------------------------------------------------------------
@@ -96,10 +131,31 @@ export async function handleMessageEvent(ctx: MonitorContext, data: unknown): Pr
 
     const msgId = event.message?.message_id ?? 'unknown';
     const chatId = event.message?.chat_id ?? '';
-    // In topic groups, reply events carry root_id but not thread_id.
-    // Use root_id as fallback so different topics get separate queue keys
-    // and can be processed in parallel.
-    const threadId = event.message?.thread_id || event.message?.root_id || undefined;
+    const isGroup = event.message?.chat_type === 'group';
+    const account = getLarkAccount(ctx.cfg, accountId);
+    const groupConfig = isGroup ? resolveFeishuGroupConfig({ cfg: account.config, groupId: chatId }) : undefined;
+    const defaultGroupConfig = isGroup ? account.config?.groups?.['*'] : undefined;
+    const topicReply =
+      isGroup &&
+      (await resolveFeishuOrdinaryGroupTopicReply({
+        cfg: ctx.cfg,
+        chatId,
+        accountId,
+        groupConfig,
+        defaultConfig: defaultGroupConfig,
+        accountFeishuCfg: account.config,
+      }));
+    const rawTopicRoot = event.message?.root_id;
+    const knownTopicRoot = Boolean(
+      topicReply && rawTopicRoot && isKnownFeishuOrdinaryGroupTopicRoot({ accountId, chatId, topicId: rawTopicRoot }),
+    );
+    const threadId = resolveFeishuTopicId({
+      topicReply,
+      rootId: event.message?.root_id,
+      threadId: event.message?.thread_id,
+      messageId: msgId !== 'unknown' ? msgId : undefined,
+      seedFromMessageId: Boolean(topicReply && !event.message?.thread_id && !knownTopicRoot),
+    });
 
     // Dedup — skip duplicate messages (e.g. from WebSocket reconnects).
     if (!ctx.messageDedup.tryRecord(msgId, accountId)) {
@@ -139,6 +195,18 @@ export async function handleMessageEvent(ctx: MonitorContext, data: unknown): Pr
       threadId,
       task: async () => {
         try {
+          if (
+            isRecalledMessageOrTopic({
+              accountId,
+              chatId,
+              messageId: msgId,
+              rootMessageId: event.message?.root_id,
+              threadId,
+            })
+          ) {
+            log(`feishu[${accountId}]: message ${msgId} was recalled before dispatch; dropping queued turn`);
+            return;
+          }
           await withTicket(
             {
               messageId: msgId,
@@ -157,6 +225,10 @@ export async function handleMessageEvent(ctx: MonitorContext, data: unknown): Pr
                 runtime: ctx.runtime,
                 chatHistories: ctx.chatHistories,
                 accountId,
+                topicRouting: {
+                  enabled: Boolean(topicReply),
+                  topicId: topicReply ? threadId : undefined,
+                },
               }),
           );
         } catch (err) {

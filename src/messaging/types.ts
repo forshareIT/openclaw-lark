@@ -279,6 +279,8 @@ export interface MessageContext {
   chatId: string;
   messageId: string;
   senderId: string;
+  /** Stable sending application ID resolved from interactive message lookup. */
+  senderAppId?: string;
   senderName?: string;
   chatType: 'p2p' | 'group';
 
@@ -288,6 +290,10 @@ export interface MessageContext {
 
   /** Media resource descriptors extracted during parsing. */
   resources: ResourceDescriptor[];
+  /** Expanded children when contentType is merge_forward. */
+  forwardedEntries?: import('./converters/types').ForwardedMessageEntry[];
+  /** False when merge-forward pagination or conversion was incomplete. */
+  forwardSourceComplete?: boolean;
   /** All @mentions in the message (including bot). */
   mentions: MentionInfo[];
   /** Whether an @all / @所有人 mention was detected in the message. */

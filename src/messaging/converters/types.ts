@@ -83,12 +83,28 @@ export interface ConvertContext {
   stripBotMentions?: boolean;
 }
 
+/** One recursively-expanded child of a Feishu merge_forward message. */
+export interface ForwardedMessageEntry {
+  index: number;
+  messageId: string;
+  parentMessageId: string;
+  depth: number;
+  messageType: string;
+  senderId?: string;
+  senderName?: string;
+  createTimeMs?: number;
+  content: string;
+  resources: ResourceDescriptor[];
+}
+
 /** Result produced by a converter function. */
 export interface ConvertResult {
   /** AI-friendly formatted text. */
   content: string;
   /** Resource descriptors (images, files, audio, video, stickers). */
   resources: ResourceDescriptor[];
+  forwardedEntries?: ForwardedMessageEntry[];
+  forwardSourceComplete?: boolean;
 }
 
 /**

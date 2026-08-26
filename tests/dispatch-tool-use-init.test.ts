@@ -26,6 +26,7 @@ const {
 
 vi.mock('../src/messaging/inbound/dispatch-context', () => ({
   buildDispatchContext: buildDispatchContextMock,
+  enqueueDispatchSystemEvent: vi.fn(),
   resolveThreadSessionKey: vi.fn(),
 }));
 
@@ -53,7 +54,8 @@ vi.mock('../src/card/reply-dispatcher', () => ({
 
 vi.mock('../src/channel/chat-queue', () => ({
   buildQueueKey: vi.fn(() => 'queue-key'),
-  registerActiveDispatcher: vi.fn(),
+  registerActiveDispatcher: vi.fn(() => true),
+  isRecalledMessageOrTopic: vi.fn(() => false),
   threadScopedKey: vi.fn(() => 'thread-key'),
   unregisterActiveDispatcher: vi.fn(),
 }));
@@ -181,7 +183,11 @@ beforeEach(() => {
   vi.clearAllMocks();
 
   buildDispatchContextMock.mockReturnValue(createDispatchContext());
-  resolveToolUseDisplayConfigMock.mockReturnValue({ showToolUse: true, showToolResultDetail: false, showFullPaths: false });
+  resolveToolUseDisplayConfigMock.mockReturnValue({
+    showToolUse: true,
+    showToolResultDetail: false,
+    showFullPaths: false,
+  });
   createFeishuReplyDispatcherMock.mockReturnValue({
     dispatcher: createDispatcher(),
     replyOptions: {},
@@ -250,8 +256,10 @@ describe('dispatchToAgent tool_use trace initialization', () => {
     });
 
     expect(buildInboundPayloadMock).toHaveBeenCalledTimes(1);
-    const buildInboundPayloadArgs =
-      buildInboundPayloadMock.mock.calls[0] as unknown as [unknown, { extraFields?: unknown }];
+    const buildInboundPayloadArgs = buildInboundPayloadMock.mock.calls[0] as unknown as [
+      unknown,
+      { extraFields?: unknown },
+    ];
     expect(buildInboundPayloadArgs[1]).toMatchObject({
       extraFields: {
         SyntheticEventType: 'vc.bot.meeting_invited_v1',
@@ -259,5 +267,4 @@ describe('dispatchToAgent tool_use trace initialization', () => {
       },
     });
   });
-
 });

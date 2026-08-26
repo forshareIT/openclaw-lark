@@ -15,13 +15,13 @@
 
 import type { ClawdbotConfig } from 'openclaw/plugin-sdk';
 import type { FeishuMessageEvent, MentionInfo, MessageContext } from '../types';
-import { type ConvertContext, convertMessageContent } from '../converters/content-converter';
+import { type ConvertContext, type ConvertResult, convertMessageContent } from '../converters/content-converter';
 import { getLarkAccount } from '../../core/accounts';
 import { LarkClient } from '../../core/lark-client';
 import { larkLogger } from '../../core/lark-logger';
 import { isMentionAll } from './mention';
 import { getUserNameCache } from './user-name-cache';
-import { createFetchSubMessages, createParseResolveNames, fetchCardContent } from './parse-io';
+import { createFetchSubMessages, createParseResolveNames, fetchCardMessage } from './parse-io';
 
 const log = larkLogger('inbound/parse');
 
@@ -92,20 +92,25 @@ export async function parseMessageEvent(
   // Build merge_forward callbacks when expandCtx is provided
   let fetchSubMessages: ConvertContext['fetchSubMessages'];
   let batchResolveNames: ConvertContext['batchResolveNames'];
+  let forwardSourceComplete = true;
   if (expandCtx) {
     const account = getLarkAccount(expandCtx.cfg, acctId);
-    fetchSubMessages = createFetchSubMessages(larkClient!);
+    fetchSubMessages = createFetchSubMessages(larkClient!, () => {
+      forwardSourceComplete = false;
+    });
     batchResolveNames = createParseResolveNames(account);
   }
 
   // For interactive messages, fetch full v2 card content via API
   let effectiveContent = event.message.content;
+  let senderAppId: string | undefined;
   if (event.message.message_type === 'interactive' && expandCtx) {
-    const fullContent = await fetchCardContent(event.message.message_id, larkClient!);
-    if (fullContent) {
-      effectiveContent = fullContent;
+    const cardMessage = await fetchCardMessage(event.message.message_id, larkClient!);
+    if (cardMessage?.content) {
+      effectiveContent = cardMessage.content;
       log.info('replaced interactive content with full v2 card data');
     }
+    senderAppId = cardMessage?.senderAppId;
   }
 
   const convertCtx: ConvertContext = {
@@ -120,7 +125,25 @@ export async function parseMessageEvent(
     batchResolveNames,
     stripBotMentions: true,
   };
-  const { content, resources } = await convertMessageContent(effectiveContent, event.message.message_type, convertCtx);
+  let converted: ConvertResult;
+  try {
+    converted = await convertMessageContent(effectiveContent, event.message.message_type, convertCtx);
+  } catch (error) {
+    if (event.message.message_type !== 'merge_forward') throw error;
+    forwardSourceComplete = false;
+    log.warn(
+      `merge_forward expansion failed for ${event.message.message_id}; preserving incomplete manifest: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    converted = {
+      content: '<forwarded_messages/>',
+      resources: [],
+      forwardedEntries: [],
+      forwardSourceComplete: false,
+    };
+  }
+  const { content, resources, forwardedEntries } = converted;
 
   const createTimeStr = event.message.create_time;
   const createTime = createTimeStr ? parseInt(createTimeStr, 10) : undefined;
@@ -129,6 +152,7 @@ export async function parseMessageEvent(
     chatId: event.message.chat_id,
     messageId: event.message.message_id,
     senderId: event.sender.sender_id.open_id || '',
+    senderAppId,
     chatType: event.message.chat_type,
     rootId: event.message.root_id || undefined,
     parentId: event.message.parent_id || undefined,
@@ -136,6 +160,8 @@ export async function parseMessageEvent(
     content,
     contentType: event.message.message_type,
     resources,
+    forwardedEntries,
+    forwardSourceComplete: forwardSourceComplete && converted.forwardSourceComplete !== false,
     mentions: mentionList,
     mentionAll,
     // Per Feishu docs, im.message.receive_v1 sets sender_type to 'user' or

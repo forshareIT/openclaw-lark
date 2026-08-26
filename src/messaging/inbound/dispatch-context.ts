@@ -89,11 +89,7 @@ export function buildDispatchContext(params: {
   const feishuFrom = `feishu:${ctx.senderId}`;
   // Comment targets use the comment target string directly as the "To"
   // so the outbound routing layer can detect it and route through Drive API.
-  const feishuTo = isComment
-    ? ctx.chatId
-    : isGroup
-      ? `chat:${ctx.chatId}`
-      : `user:${ctx.senderId}`;
+  const feishuTo = isComment ? ctx.chatId : isGroup ? `chat:${ctx.chatId}` : `user:${ctx.senderId}`;
 
   const envelopeFrom = isGroup ? `${ctx.chatId}:${ctx.senderId}` : ctx.senderId;
 
@@ -114,26 +110,6 @@ export function buildDispatchContext(params: {
         },
   });
 
-  // ---- System event ----
-  const sender = ctx.senderName ? `${ctx.senderName} (${ctx.senderId})` : ctx.senderId;
-  const location = isComment ? `comment ${ctx.chatId}` : isGroup ? `group ${ctx.chatId}` : 'DM';
-
-  const tags: string[] = [];
-  tags.push(`msg:${ctx.messageId}`);
-  if (ctx.parentId) tags.push(`reply_to:${ctx.parentId}`);
-  if (ctx.contentType !== 'text') tags.push(ctx.contentType);
-  if (ctx.mentions.some((m) => m.isBot)) tags.push('@bot');
-  if (ctx.threadId) tags.push(`thread:${ctx.threadId}`);
-  if (ctx.resources.length > 0) {
-    tags.push(`${ctx.resources.length} attachment(s)`);
-  }
-  const tagStr = tags.length > 0 ? ` [${tags.join(', ')}]` : '';
-
-  core.system.enqueueSystemEvent(`Feishu[${account.accountId}] ${location} | ${sender}${tagStr}`, {
-    sessionKey: route.sessionKey,
-    contextKey: `feishu:message:${ctx.chatId}:${ctx.messageId}`,
-  });
-
   return {
     ctx,
     accountScopedCfg,
@@ -152,6 +128,25 @@ export function buildDispatchContext(params: {
     threadSessionKey: undefined,
     commandAuthorized: params.commandAuthorized,
   };
+}
+
+/** Enqueue the system event after the effective thread/topic session is known. */
+export function enqueueDispatchSystemEvent(dc: DispatchContext): void {
+  const { ctx, account, core, isGroup, route } = dc;
+  const isComment = isCommentTarget(ctx.chatId);
+  const sender = ctx.senderName ? `${ctx.senderName} (${ctx.senderId})` : ctx.senderId;
+  const location = isComment ? `comment ${ctx.chatId}` : isGroup ? `group ${ctx.chatId}` : 'DM';
+  const tags: string[] = [`msg:${ctx.messageId}`];
+  if (ctx.parentId) tags.push(`reply_to:${ctx.parentId}`);
+  if (ctx.contentType !== 'text') tags.push(ctx.contentType);
+  if (ctx.mentions.some((m) => m.isBot)) tags.push('@bot');
+  if (ctx.threadId) tags.push(`thread:${ctx.threadId}`);
+  if (ctx.resources.length > 0) tags.push(`${ctx.resources.length} attachment(s)`);
+  const tagStr = tags.length > 0 ? ` [${tags.join(', ')}]` : '';
+  core.system.enqueueSystemEvent(`Feishu[${account.accountId}] ${location} | ${sender}${tagStr}`, {
+    sessionKey: dc.threadSessionKey ?? route.sessionKey,
+    contextKey: `feishu:message:${ctx.chatId}:${ctx.messageId}`,
+  });
 }
 
 // ---------------------------------------------------------------------------

@@ -22,6 +22,7 @@ import {
   handleCardActionEvent,
   handleCommentEvent,
   handleMessageEvent,
+  handleMessageRecalledEvent,
   handleReactionEvent,
   handleVcMeetingInvitedEvent,
 } from './event-handlers';
@@ -97,6 +98,7 @@ async function monitorSingleAccount(params: {
   await lark.startWS({
     handlers: {
       'im.message.receive_v1': (data) => handleMessageEvent(ctx, data),
+      'im.message.recalled_v1': (data) => handleMessageRecalledEvent(ctx, data),
       'im.message.message_read_v1': async () => {},
       'im.message.reaction.created_v1': (data) => handleReactionEvent(ctx, data),
       // These events are expected in normal usage but do not affect the

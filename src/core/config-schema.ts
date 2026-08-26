@@ -9,6 +9,7 @@
  */
 
 import { toJSONSchema, z } from 'zod';
+import { VALID_FEISHU_EMOJI_TYPES } from '../messaging/outbound/reactions';
 
 export { z };
 
@@ -67,6 +68,20 @@ const FeishuFooterSchema = z
     cache: z.boolean().optional(),
     context: z.boolean().optional(),
     model: z.boolean().optional(),
+    sessionId: z.boolean().optional(),
+  })
+  .optional();
+
+/** Bounded, untrusted reply/forward context passed to the agent. */
+export const FeishuReplyContextSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    maxChars: z.number().int().min(1000).max(20000).optional(),
+    perMessageMaxChars: z.number().int().min(200).max(2000).optional(),
+    structuredMaxChars: z.number().int().min(4000).max(50000).optional(),
+    maxItems: z.number().int().min(1).max(100).optional(),
+    structuredForward: z.boolean().optional(),
+    retrieval: z.enum(['off', 'on-truncation', 'always']).optional(),
   })
   .optional();
 
@@ -120,6 +135,39 @@ const AllowBotsSchema = z.union([z.boolean(), z.literal('mentions')]).optional()
 
 const ReactionNotificationModeSchema = z.enum(['off', 'own', 'all']).optional();
 
+const TypingIndicatorEmojiSchema = z
+  .string()
+  .trim()
+  .refine((value) => VALID_FEISHU_EMOJI_TYPES.has(value), {
+    message: 'typingIndicatorEmoji must be a valid Feishu emoji type',
+  })
+  .optional();
+
+const FeedbackConfigSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    contentMode: z.enum(['none', 'preview', 'full']).optional(),
+    promptPreviewChars: z.number().int().min(0).max(10000).optional(),
+    answerPreviewChars: z.number().int().min(0).max(50000).optional(),
+    databasePath: z.string().trim().min(1).optional(),
+    retentionDays: z.number().int().min(1).max(3650).optional(),
+    nativeReactions: z.boolean().optional(),
+    identityDisplay: z.enum(['none', 'off', 'positive-only', 'all']).optional(),
+    maxVisibleNames: z.number().int().min(0).max(8).optional(),
+    identityRetentionDays: z.number().int().min(1).max(365).optional(),
+    cardRefresh: z.boolean().optional(),
+    identity: z
+      .object({
+        display: z.enum(['none', 'off', 'positive-only', 'all']).optional(),
+        maxVisibleNames: z.number().int().min(0).max(8).optional(),
+        retentionDays: z.number().int().min(1).max(365).optional(),
+      })
+      .optional(),
+    card: z.object({ refresh: z.boolean().optional() }).optional(),
+    dashboard: z.object({ enabled: z.boolean().optional() }).optional(),
+  })
+  .optional();
+
 export const UATConfigSchema = z
   .object({
     enabled: z.boolean().optional(),
@@ -148,6 +196,10 @@ export const FeishuGroupSchema = z.object({
   allowFrom: AllowFromSchema,
   systemPrompt: z.string().optional(),
   allowBots: AllowBotsSchema,
+  allowBotFrom: AllowFromSchema,
+  allowBotMessageTypes: z.array(z.string()).optional(),
+  topicReply: z.boolean().optional(),
+  replyContext: FeishuReplyContextSchema,
   // When true, bot-to-bot replies are allowed to stay inside a thread/topic
   // instead of being forced to the main chat (relaxes the #32980 guard).
   replyInThread: z.boolean().optional(),
@@ -191,6 +243,7 @@ export const FeishuAccountConfigSchema = z.object({
       showFullPaths: z.boolean().optional(),
     })
     .optional(),
+  progressDisplay: z.enum(['off', 'live', 'live-and-collapsed']).optional(),
   tools: FeishuToolsFlagSchema,
   footer: FeishuFooterSchema,
   markdown: MarkdownConfigSchema,
@@ -198,8 +251,15 @@ export const FeishuAccountConfigSchema = z.object({
   capabilities: CapabilitiesSchema,
   dedup: DedupSchema,
   reactionNotifications: ReactionNotificationModeSchema,
+  typingIndicator: z.boolean().optional(),
+  typingIndicatorEmoji: TypingIndicatorEmojiSchema,
+  feedback: FeedbackConfigSchema,
   threadSession: z.boolean().optional(),
+  topicReply: z.boolean().optional(),
+  replyContext: FeishuReplyContextSchema,
   allowBots: AllowBotsSchema,
+  allowBotFrom: AllowFromSchema,
+  allowBotMessageTypes: z.array(z.string()).optional(),
   // Account-level default for letting bot-to-bot replies stay in a thread
   // (per-group `replyInThread` overrides this).
   replyInThread: z.boolean().optional(),

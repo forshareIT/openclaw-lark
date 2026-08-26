@@ -36,6 +36,10 @@ vi.mock('../src/messaging/inbound/handler-registry', () => ({ injectInboundHandl
 vi.mock('../src/messaging/inbound/dispatch', () => ({ dispatchToAgent: vi.fn() }));
 vi.mock('../src/messaging/inbound/policy', () => ({
   resolveFeishuGroupConfig: vi.fn(),
+  resolveFeishuOrdinaryGroupTopicReply: vi.fn().mockResolvedValue(false),
+  resolveFeishuTopicId: vi.fn(({ threadId, rootId }) => threadId ?? rootId),
+  isKnownFeishuOrdinaryGroupTopicRoot: vi.fn().mockReturnValue(false),
+  rememberFeishuOrdinaryGroupTopicRoot: vi.fn(),
   splitLegacyGroupAllowFrom: vi.fn().mockReturnValue({ senderAllowFrom: [] }),
 }));
 vi.mock('../src/messaging/inbound/bot-loop-guard', () => ({
@@ -47,7 +51,11 @@ vi.mock('../src/core/accounts', () => ({
 }));
 vi.mock('../src/core/lark-client', () => ({
   LarkClient: {
-    runtime: { channel: { commands: { shouldComputeCommandAuthorized: false, resolveCommandAuthorizedFromAuthorizers: vi.fn() } } },
+    runtime: {
+      channel: {
+        commands: { shouldComputeCommandAuthorized: false, resolveCommandAuthorizedFromAuthorizers: vi.fn() },
+      },
+    },
   },
 }));
 vi.mock('../src/core/lark-logger', () => ({ larkLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));

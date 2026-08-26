@@ -13,6 +13,256 @@ import type { GroupToolPolicyConfig } from 'openclaw/plugin-sdk/channel-policy';
 import type { FeishuConfig, FeishuGroupConfig } from '../../core/types';
 import { getLarkAccount } from '../../core/accounts';
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { getChatInfo } from '../../core/chat-info-cache';
+
+const ORDINARY_GROUP_TOPIC_ROOT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_ORDINARY_GROUP_TOPIC_ROOTS = 50_000;
+const MAX_TOPIC_ROOT_ID_CHARS = 512;
+const MAX_TOPIC_ROOT_JOURNAL_BYTES = 16 * 1024 * 1024;
+const COMPACT_TOPIC_ROOT_JOURNAL_BYTES = 8 * 1024 * 1024;
+const COMPACT_TOPIC_ROOT_WRITE_COUNT = 500;
+
+interface TopicRootRecord {
+  accountId: string;
+  chatId: string;
+  topicId: string;
+  expiresAt: number;
+}
+
+export interface ResolvedFeishuReplyContextConfig {
+  enabled: boolean;
+  maxChars: number;
+  perMessageMaxChars: number;
+  structuredMaxChars: number;
+  maxItems: number;
+  structuredForward: boolean;
+  retrieval: 'off' | 'on-truncation' | 'always';
+}
+
+const ordinaryGroupTopicRoots = new Map<string, TopicRootRecord>();
+let persistenceLoaded = false;
+let persistencePath: string | undefined;
+let persistedWrites = 0;
+let persistenceWarningEmitted = false;
+
+function topicRootKey(params: Pick<TopicRootRecord, 'accountId' | 'chatId' | 'topicId'>): string {
+  return JSON.stringify([params.accountId, params.chatId, params.topicId]);
+}
+
+function validTopicRootPart(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_TOPIC_ROOT_ID_CHARS;
+}
+
+function resolveTopicRootPersistencePath(): string | undefined {
+  const home = String(process.env.OPENCLAW_HOME ?? process.env.OPENCLAW_STATE_DIR ?? '').trim();
+  if (!home || !path.isAbsolute(home)) return undefined;
+  return path.join(home, 'state', 'lark-ordinary-group-topic-roots.jsonl');
+}
+
+function warnPersistenceOnce(error: unknown): void {
+  if (persistenceWarningEmitted) return;
+  persistenceWarningEmitted = true;
+  console.warn(
+    `[feishu/topic-root-registry] persistence unavailable; continuing process-local: ${error instanceof Error ? error.message : String(error)}`,
+  );
+}
+
+function pruneOrdinaryGroupTopicRoots(now = Date.now()): void {
+  for (const [key, value] of ordinaryGroupTopicRoots) {
+    if (value.expiresAt <= now) ordinaryGroupTopicRoots.delete(key);
+  }
+  while (ordinaryGroupTopicRoots.size > MAX_ORDINARY_GROUP_TOPIC_ROOTS) {
+    const oldest = ordinaryGroupTopicRoots.keys().next().value;
+    if (!oldest) break;
+    ordinaryGroupTopicRoots.delete(oldest);
+  }
+}
+
+function compactTopicRootJournal(filePath: string): void {
+  try {
+    const now = Date.now();
+    pruneOrdinaryGroupTopicRoots(now);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const tempPath = `${filePath}.${process.pid}.${now}.tmp`;
+    const lines = [...ordinaryGroupTopicRoots.values()].map((value) =>
+      JSON.stringify({
+        v: 1,
+        account_id: value.accountId,
+        chat_id: value.chatId,
+        topic_id: value.topicId,
+        expires_at: value.expiresAt,
+      }),
+    );
+    fs.writeFileSync(tempPath, lines.length > 0 ? `${lines.join('\n')}\n` : '', {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.renameSync(tempPath, filePath);
+    persistedWrites = 0;
+  } catch (error) {
+    warnPersistenceOnce(error);
+  }
+}
+
+function loadTopicRootJournal(filePath: string): void {
+  try {
+    if (!fs.existsSync(filePath)) return;
+    const stat = fs.statSync(filePath);
+    let raw: string;
+    let oversized = false;
+    if (stat.size > MAX_TOPIC_ROOT_JOURNAL_BYTES) {
+      oversized = true;
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const buffer = Buffer.alloc(MAX_TOPIC_ROOT_JOURNAL_BYTES);
+        const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, stat.size - buffer.length);
+        raw = buffer.subarray(0, bytesRead).toString('utf8');
+        const firstNewline = raw.indexOf('\n');
+        raw = firstNewline >= 0 ? raw.slice(firstNewline + 1) : '';
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      raw = fs.readFileSync(filePath, 'utf8');
+    }
+    const now = Date.now();
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line) continue;
+      let record: Record<string, unknown>;
+      try {
+        record = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const accountId = record.account_id;
+      const chatId = record.chat_id;
+      const topicId = record.topic_id;
+      const expiresAt = Number(record.expires_at);
+      if (
+        record.v !== 1 ||
+        !validTopicRootPart(accountId) ||
+        !validTopicRootPart(chatId) ||
+        !validTopicRootPart(topicId) ||
+        !Number.isFinite(expiresAt) ||
+        expiresAt <= now
+      ) {
+        continue;
+      }
+      const key = topicRootKey({ accountId, chatId, topicId });
+      ordinaryGroupTopicRoots.delete(key);
+      ordinaryGroupTopicRoots.set(key, { accountId, chatId, topicId, expiresAt });
+    }
+    pruneOrdinaryGroupTopicRoots(now);
+    if (oversized || stat.size > COMPACT_TOPIC_ROOT_JOURNAL_BYTES) compactTopicRootJournal(filePath);
+  } catch (error) {
+    warnPersistenceOnce(error);
+  }
+}
+
+function ensureTopicRootPersistenceLoaded(): void {
+  const filePath = resolveTopicRootPersistencePath();
+  if (persistenceLoaded && persistencePath === filePath) return;
+  persistenceLoaded = true;
+  persistencePath = filePath;
+  if (filePath) loadTopicRootJournal(filePath);
+}
+
+function persistTopicRoot(value: TopicRootRecord): void {
+  if (!persistencePath) return;
+  try {
+    fs.mkdirSync(path.dirname(persistencePath), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(
+      persistencePath,
+      `${JSON.stringify({
+        v: 1,
+        account_id: value.accountId,
+        chat_id: value.chatId,
+        topic_id: value.topicId,
+        expires_at: value.expiresAt,
+      })}\n`,
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    persistedWrites += 1;
+    if (
+      persistedWrites >= COMPACT_TOPIC_ROOT_WRITE_COUNT ||
+      fs.statSync(persistencePath).size > COMPACT_TOPIC_ROOT_JOURNAL_BYTES
+    ) {
+      compactTopicRootJournal(persistencePath);
+    }
+  } catch (error) {
+    warnPersistenceOnce(error);
+  }
+}
+
+export function rememberFeishuOrdinaryGroupTopicRoot(
+  params: Pick<TopicRootRecord, 'accountId' | 'chatId' | 'topicId'>,
+): void {
+  if (
+    !validTopicRootPart(params.accountId) ||
+    !validTopicRootPart(params.chatId) ||
+    !validTopicRootPart(params.topicId)
+  ) {
+    return;
+  }
+  ensureTopicRootPersistenceLoaded();
+  const now = Date.now();
+  pruneOrdinaryGroupTopicRoots(now);
+  const key = topicRootKey(params);
+  const value = { ...params, expiresAt: now + ORDINARY_GROUP_TOPIC_ROOT_TTL_MS };
+  ordinaryGroupTopicRoots.delete(key);
+  ordinaryGroupTopicRoots.set(key, value);
+  persistTopicRoot(value);
+}
+
+export function isKnownFeishuOrdinaryGroupTopicRoot(
+  params: Pick<TopicRootRecord, 'accountId' | 'chatId' | 'topicId'>,
+): boolean {
+  if (
+    !validTopicRootPart(params.accountId) ||
+    !validTopicRootPart(params.chatId) ||
+    !validTopicRootPart(params.topicId)
+  ) {
+    return false;
+  }
+  ensureTopicRootPersistenceLoaded();
+  const now = Date.now();
+  pruneOrdinaryGroupTopicRoots(now);
+  const key = topicRootKey(params);
+  const value = ordinaryGroupTopicRoots.get(key);
+  if (!value || value.expiresAt <= now) {
+    ordinaryGroupTopicRoots.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function clearFeishuOrdinaryGroupTopicRootsForTests(): void {
+  ordinaryGroupTopicRoots.clear();
+  persistenceLoaded = true;
+  persistencePath = resolveTopicRootPersistencePath();
+  persistedWrites = 0;
+}
+
+export function reloadFeishuOrdinaryGroupTopicRootsForTests(): void {
+  ordinaryGroupTopicRoots.clear();
+  persistenceLoaded = false;
+  persistencePath = undefined;
+  persistedWrites = 0;
+  ensureTopicRootPersistenceLoaded();
+}
+
+export const DEFAULT_FEISHU_REPLY_CONTEXT_CONFIG: Readonly<ResolvedFeishuReplyContextConfig> = Object.freeze({
+  enabled: true,
+  maxChars: 5000,
+  perMessageMaxChars: 1800,
+  structuredMaxChars: 16000,
+  maxItems: 50,
+  structuredForward: true,
+  retrieval: 'on-truncation',
+});
+
 // ---------------------------------------------------------------------------
 // Allowlist matching
 // ---------------------------------------------------------------------------
@@ -52,7 +302,7 @@ export function resolveFeishuAllowlistMatch(params: {
     return { allowed: true, matchKey: senderId, matchSource: 'id' };
   }
 
-/*  // Match by sender display name
+  /*  // Match by sender display name
   const senderName = params.senderName?.toLowerCase();
   if (senderName && allowFrom.includes(senderName)) {
     return { allowed: true, matchKey: senderName, matchSource: 'name' };
@@ -91,6 +341,77 @@ export function resolveFeishuGroupConfig(params: {
   const lowered = groupId.toLowerCase();
   const matchKey = Object.keys(groups).find((key) => key.toLowerCase() === lowered);
   return matchKey ? groups[matchKey] : undefined;
+}
+
+export function resolveFeishuTopicReply(params: {
+  groupConfig?: FeishuGroupConfig;
+  defaultConfig?: FeishuGroupConfig;
+  accountFeishuCfg?: FeishuConfig;
+}): boolean {
+  return (
+    params.groupConfig?.topicReply ?? params.defaultConfig?.topicReply ?? params.accountFeishuCfg?.topicReply ?? false
+  );
+}
+
+export function resolveFeishuReplyContextConfig(params: {
+  groupConfig?: FeishuGroupConfig;
+  defaultConfig?: FeishuGroupConfig;
+  accountFeishuCfg?: FeishuConfig;
+}): ResolvedFeishuReplyContextConfig {
+  const sources = [
+    params.groupConfig?.replyContext,
+    params.defaultConfig?.replyContext,
+    params.accountFeishuCfg?.replyContext,
+  ];
+  const pick = <K extends keyof ResolvedFeishuReplyContextConfig>(key: K): ResolvedFeishuReplyContextConfig[K] => {
+    for (const source of sources) {
+      if (source?.[key] !== undefined) {
+        return source[key] as ResolvedFeishuReplyContextConfig[K];
+      }
+    }
+    return DEFAULT_FEISHU_REPLY_CONTEXT_CONFIG[key];
+  };
+  const maxChars = pick('maxChars');
+  return {
+    enabled: pick('enabled'),
+    maxChars,
+    perMessageMaxChars: Math.min(2000, maxChars, pick('perMessageMaxChars')),
+    structuredMaxChars: pick('structuredMaxChars'),
+    maxItems: pick('maxItems'),
+    structuredForward: pick('structuredForward'),
+    retrieval: pick('retrieval'),
+  };
+}
+
+export async function resolveFeishuOrdinaryGroupTopicReply(params: {
+  cfg: Parameters<typeof getChatInfo>[0]['cfg'];
+  chatId: string;
+  accountId: string;
+  groupConfig?: FeishuGroupConfig;
+  defaultConfig?: FeishuGroupConfig;
+  accountFeishuCfg?: FeishuConfig;
+}): Promise<boolean> {
+  if (!resolveFeishuTopicReply(params)) return false;
+  const info = await getChatInfo({
+    cfg: params.cfg,
+    chatId: params.chatId,
+    accountId: params.accountId,
+  });
+  return info?.chatMode === 'group' && info.groupMessageType === 'chat';
+}
+
+export function resolveFeishuTopicId(params: {
+  topicReply: boolean;
+  rootId?: string;
+  threadId?: string;
+  messageId?: string;
+  seedFromMessageId?: boolean;
+}): string | undefined {
+  if (params.topicReply) {
+    if (params.seedFromMessageId && params.messageId) return params.messageId;
+    return params.rootId || params.threadId || params.messageId || undefined;
+  }
+  return params.threadId || params.rootId || undefined;
 }
 
 // ---------------------------------------------------------------------------
