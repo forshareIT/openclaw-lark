@@ -8,13 +8,13 @@
  * extraction, and group access checks.
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import type { ChannelGroupContext } from 'openclaw/plugin-sdk/channel-contract';
 import type { GroupToolPolicyConfig } from 'openclaw/plugin-sdk/channel-policy';
 import type { FeishuConfig, FeishuGroupConfig } from '../../core/types';
 import { getLarkAccount } from '../../core/accounts';
 
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import { getChatInfo } from '../../core/chat-info-cache';
 
 const ORDINARY_GROUP_TOPIC_ROOT_TTL_MS = 30 * 24 * 60 * 60 * 1000;

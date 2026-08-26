@@ -4,8 +4,8 @@
  */
 
 import { larkLogger } from '../../core/lark-logger';
-import type { ApiMessageItem, ContentConverterFn, ConvertContext, ForwardedMessageEntry } from './types';
 import type { ResourceDescriptor } from '../types';
+import type { ApiMessageItem, ContentConverterFn, ConvertContext, ForwardedMessageEntry } from './types';
 import { buildConvertContextFromItem } from './content-converter-helpers';
 
 const log = larkLogger('converters/merge-forward');

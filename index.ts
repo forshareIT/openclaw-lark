@@ -27,10 +27,68 @@ import {
 import { registerCommands } from './src/commands/index';
 import { larkLogger } from './src/core/lark-logger';
 import { emitSecurityWarnings } from './src/core/security-check';
-import { recordToolUseEnd, recordToolUseStart } from './src/card/tool-use-trace-store';
+import {
+  routeAgentEndToActiveController,
+  routeAgentEventToActiveController,
+  routeToolHookToActiveController,
+} from './src/card/streaming-card-controller';
+import { registerFeedbackDashboard } from './src/feedback/dashboard';
+import { closeFeedbackStores, recordSkillUsedEvent } from './src/feedback/store';
 import { sanitizeParamsForLog } from './src/card/reasoning-utils';
 
 const log = larkLogger('plugin');
+
+const SKILL_READ_TOOLS = new Set([
+  'read',
+  'read_file',
+  'read_text_file',
+  'mcp__filesystem__read_file',
+  'mcp__filesystem__read_text_file',
+]);
+
+function extractSkillReadEvent(event: any, ctx: any): Record<string, unknown> | undefined {
+  const toolName = typeof event?.toolName === 'string' ? event.toolName.trim() : '';
+  if (!SKILL_READ_TOOLS.has(toolName.toLowerCase()) || event?.error) return undefined;
+  const candidates = [
+    ...(Array.isArray(event?.derivedPaths) ? event.derivedPaths : []),
+    event?.params?.path,
+    event?.params?.file_path,
+    event?.params?.filePath,
+  ];
+  for (const value of candidates) {
+    if (typeof value !== 'string') continue;
+    const normalized = value.trim().replaceAll('\\', '/');
+    if (!/(?:^|\/)skills\//i.test(normalized) || !/\/SKILL\.md$/i.test(normalized)) continue;
+    const segments = normalized.split('/').filter(Boolean);
+    const skillFileIndex = segments.findLastIndex((segment) => segment.toLowerCase() === 'skill.md');
+    const skillName = skillFileIndex > 0 ? segments[skillFileIndex - 1] : '';
+    const skillsIndex = segments
+      .slice(0, skillFileIndex)
+      .findLastIndex((segment) => segment.toLowerCase() === 'skills');
+    if (!skillName || skillsIndex < 0 || !/^[A-Za-z0-9._:-]{1,128}$/.test(skillName)) continue;
+    const skillSource =
+      normalized.includes('/node_modules/') ||
+      normalized.includes('/plugins/cache/') ||
+      normalized.includes('/skills/.system/')
+        ? 'bundled'
+        : 'workspace';
+    return {
+      type: 'skill.used',
+      runId: event.runId ?? ctx?.runId,
+      sessionKey: ctx?.sessionKey,
+      sessionId: ctx?.sessionId,
+      agentId: ctx?.agentId,
+      skillName,
+      skillSource,
+      activation: 'read',
+      skillFile: segments.slice(skillsIndex).join('/'),
+      toolName,
+      toolCallId: event.toolCallId ?? ctx?.toolCallId,
+      ts: Date.now(),
+    };
+  }
+  return undefined;
+}
 
 // ---------------------------------------------------------------------------
 // Re-exports for external consumers
@@ -110,6 +168,26 @@ const plugin = {
     LarkClient.setRuntime(api.runtime);
     api.registerChannel({ plugin: feishuPlugin });
 
+    registerFeedbackDashboard(api);
+    const feedbackRetryTimers = new Set<NodeJS.Timeout>();
+    const persistSkillEvent = (event: Record<string, unknown>, attempt = 0): void => {
+      const result = recordSkillUsedEvent(event, { logger: api.logger });
+      if (result?.reason === 'turn_not_found' && attempt < 2) {
+        const delayMs = attempt === 0 ? 250 : 1000;
+        const timer = setTimeout(() => {
+          feedbackRetryTimers.delete(timer);
+          persistSkillEvent(event, attempt + 1);
+        }, delayMs);
+        timer.unref?.();
+        feedbackRetryTimers.add(timer);
+      }
+    };
+    api.on('gateway_stop', () => {
+      for (const timer of feedbackRetryTimers) clearTimeout(timer);
+      feedbackRetryTimers.clear();
+      closeFeedbackStores();
+    });
+
     // ========================================
 
     // Register OAPI tools (calendar, task - using Feishu Open API directly)
@@ -127,30 +205,34 @@ const plugin = {
     // Register AskUserQuestion tool (interactive card-based user prompting)
     registerAskUserQuestionTool(api);
 
-    api.on('before_tool_call', (event, ctx) => {
-      recordToolUseStart({
-        sessionKey: ctx.sessionKey,
-        toolName: event.toolName,
-        toolParams: event.params,
-        toolCallId: event.toolCallId ?? ctx.toolCallId,
-        runId: event.runId ?? ctx.runId,
+    (api as any).agent.events.registerAgentEventSubscription({
+      id: 'feishu-streaming-card-events',
+      description: 'Route publishable commentary and exact tool lifecycle events to the active Feishu card',
+      streams: ['item', 'tool'],
+      handle: (event: unknown) => {
+        routeAgentEventToActiveController(event);
+      },
+    });
+    (api as any).on('agent_end', async (event: any, ctx: any) => {
+      if (event.success) return;
+      await routeAgentEndToActiveController({
+        runId: event.runId ?? ctx?.runId,
+        sessionKey: ctx?.sessionKey,
+        error: event.error,
       });
+    });
+
+    api.on('before_tool_call', (event, ctx) => {
+      routeToolHookToActiveController('start', event, ctx);
       if (!event.toolName.startsWith('feishu_')) return;
       const paramsPreview = sanitizeParamsForLog(event.params);
       log.info(`tool call: ${event.toolName} session=${ctx.sessionKey ?? '-'} params=${paramsPreview}`);
     });
 
     api.on('after_tool_call', (event, ctx) => {
-      recordToolUseEnd({
-        sessionKey: ctx.sessionKey,
-        toolName: event.toolName,
-        toolParams: event.params,
-        toolCallId: event.toolCallId ?? ctx.toolCallId,
-        runId: event.runId ?? ctx.runId,
-        result: event.result,
-        error: event.error,
-        durationMs: event.durationMs,
-      });
+      routeToolHookToActiveController('result', event, ctx);
+      const skillEvent = extractSkillReadEvent(event, ctx);
+      if (skillEvent) persistSkillEvent(skillEvent);
       if (!event.toolName.startsWith('feishu_')) return;
       if (event.error) {
         log.error(

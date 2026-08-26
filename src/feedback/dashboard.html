@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>OpenClaw 回答满意度</title>
+  <style>
+    :root {
+      --canvas: #f4f7fb;
+      --surface: rgba(255, 255, 255, 0.94);
+      --surface-strong: #fff;
+      --ink: #172033;
+      --muted: #687386;
+      --line: #e4e9f1;
+      --brand: #3157d5;
+      --brand-soft: #eaf0ff;
+      --positive: #16835d;
+      --positive-soft: #e6f6ef;
+      --negative: #c7463d;
+      --negative-soft: #fdecea;
+      --resolved: #7357c5;
+      --resolved-soft: #f0ebff;
+      --participant: #ad6a16;
+      --participant-soft: #fff4df;
+      --shadow: 0 14px 40px rgba(37, 48, 74, 0.08);
+      --radius: 18px;
+    }
+    * { box-sizing: border-box; }
+    html { min-width: 320px; background: var(--canvas); }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 8% -10%, rgba(79, 111, 231, 0.14), transparent 30rem),
+        radial-gradient(circle at 92% 0%, rgba(32, 161, 117, 0.10), transparent 26rem),
+        var(--canvas);
+      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    button, input, select { font: inherit; }
+    button, input { border-radius: 10px; }
+    button:focus-visible, input:focus-visible {
+      outline: 3px solid rgba(49, 87, 213, 0.2);
+      outline-offset: 1px;
+    }
+    .page-shell {
+      width: min(1440px, calc(100% - 40px));
+      margin: 0 auto;
+      padding: 36px 0 64px;
+    }
+    .hero {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 24px;
+    }
+    .eyebrow {
+      margin: 0 0 8px;
+      color: var(--brand);
+      font-size: 12px;
+      font-weight: 750;
+      letter-spacing: 0.11em;
+      text-transform: uppercase;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(28px, 4vw, 44px);
+      line-height: 1.15;
+      letter-spacing: -0.035em;
+    }
+    .hero-copy {
+      max-width: 720px;
+      margin: 12px 0 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .hero-side {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex: 0 0 auto;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .icon-button, .primary-button, .quiet-button {
+      min-height: 40px;
+      border: 0;
+      cursor: pointer;
+      font-weight: 650;
+      transition: transform .15s ease, box-shadow .15s ease, opacity .15s ease;
+    }
+    .icon-button:hover, .primary-button:hover, .quiet-button:hover { transform: translateY(-1px); }
+    .icon-button:disabled, .primary-button:disabled, .quiet-button:disabled {
+      cursor: wait;
+      opacity: .55;
+      transform: none;
+    }
+    .icon-button {
+      padding: 0 16px;
+      color: var(--brand);
+      background: var(--surface-strong);
+      box-shadow: 0 4px 16px rgba(37, 48, 74, 0.08);
+    }
+    .filter-card, .panel, .metric-card {
+      border: 1px solid rgba(225, 231, 240, .9);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(14px);
+    }
+    .filter-card {
+      margin-bottom: 22px;
+      padding: 18px;
+      border-radius: var(--radius);
+    }
+    .filter-grid {
+      display: grid;
+      grid-template-columns: repeat(7, minmax(130px, 1fr));
+      gap: 12px;
+      align-items: end;
+    }
+    .field {
+      display: grid;
+      gap: 6px;
+      min-width: 0;
+    }
+    .field label {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 650;
+    }
+    .field input {
+      width: 100%;
+      height: 40px;
+      padding: 0 11px;
+      border: 1px solid var(--line);
+      color: var(--ink);
+      background: #fff;
+    }
+    .field input::placeholder { color: #9aa4b5; }
+    .filter-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 9px;
+      margin-top: 14px;
+    }
+    .primary-button { padding: 0 18px; color: #fff; background: var(--brand); }
+    .quiet-button { padding: 0 16px; color: var(--muted); background: #eef1f6; }
+    #load-status {
+      align-self: center;
+      min-height: 20px;
+      margin-right: auto;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    #load-status[data-state="error"] { color: var(--negative); }
+    #load-status[data-state="loading"]::before {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      margin-right: 7px;
+      border-radius: 50%;
+      background: var(--brand);
+      content: "";
+      animation: pulse 1s ease-in-out infinite alternate;
+    }
+    @keyframes pulse { to { opacity: .25; transform: scale(.75); } }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(158px, 1fr));
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+    .metric-card {
+      position: relative;
+      overflow: hidden;
+      min-height: 124px;
+      padding: 19px;
+      border-radius: 16px;
+    }
+    .metric-card::after {
+      position: absolute;
+      top: -30px;
+      right: -28px;
+      width: 90px;
+      height: 90px;
+      border-radius: 50%;
+      background: var(--accent-soft, var(--brand-soft));
+      content: "";
+    }
+    .metric-label { position: relative; z-index: 1; color: var(--muted); font-size: 12px; font-weight: 650; }
+    .metric-value {
+      position: relative;
+      z-index: 1;
+      margin-top: 6px;
+      font-size: clamp(25px, 3vw, 34px);
+      font-weight: 760;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+    }
+    .metric-detail { position: relative; z-index: 1; margin-top: 5px; color: var(--muted); font-size: 12px; }
+    .metric-positive { --accent-soft: var(--positive-soft); }
+    .metric-resolved { --accent-soft: var(--resolved-soft); }
+    .metric-negative { --accent-soft: var(--negative-soft); }
+    .metric-participant { --accent-soft: var(--participant-soft); }
+    .methodology {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1px;
+      overflow: hidden;
+      margin: -4px 0 22px;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: var(--line);
+    }
+    .method-item {
+      min-width: 0;
+      padding: 13px 15px;
+      background: rgba(255, 255, 255, .88);
+    }
+    .method-item strong {
+      display: block;
+      margin-bottom: 2px;
+      color: #39445a;
+      font-size: 12px;
+    }
+    .method-item span {
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .dashboard-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.7fr) minmax(300px, .8fr);
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+    .panel {
+      min-width: 0;
+      padding: 20px;
+      border-radius: var(--radius);
+    }
+    .panel-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 20px;
+      margin-bottom: 17px;
+    }
+    .panel-head h2 { margin: 0; font-size: 17px; letter-spacing: -.015em; }
+    .panel-head p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+    .chart-legend { display: flex; gap: 14px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+    .legend-dot::before {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      margin-right: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      content: "";
+    }
+    .legend-positive { color: var(--positive); }
+    .legend-coverage { color: var(--brand); }
+    #trend-chart { display: block; width: 100%; min-height: 230px; overflow: visible; }
+    .chart-grid { stroke: #e8ecf2; stroke-width: 1; }
+    .chart-axis, .chart-empty { fill: #7d8798; font-size: 11px; }
+    .chart-line { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    .chart-positive { stroke: var(--positive); fill: var(--positive); }
+    .chart-coverage { stroke: var(--brand); fill: var(--brand); }
+    .chart-dot { stroke: #fff; stroke-width: 2; }
+    .reason-row + .reason-row { margin-top: 14px; }
+    .reason-label { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+    .reason-label strong { color: var(--negative); }
+    .reason-track { overflow: hidden; height: 8px; border-radius: 999px; background: #f0f2f6; }
+    .reason-bar { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #dc685f, var(--negative)); }
+    .empty-copy { margin: 44px 0; color: var(--muted); text-align: center; }
+    .table-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 11px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+    th { color: var(--muted); font-size: 11px; font-weight: 680; letter-spacing: .02em; }
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: rgba(244, 247, 251, .75); }
+    .cell-primary { max-width: 260px; overflow: hidden; font-weight: 650; text-overflow: ellipsis; }
+    .cell-number { text-align: right; font-variant-numeric: tabular-nums; }
+    .cell-positive { color: var(--positive); font-weight: 650; }
+    .cell-negative { color: var(--negative); }
+    .cell-resolved { color: var(--resolved); font-weight: 650; }
+    .table-empty { padding: 42px 12px; color: var(--muted); text-align: center; }
+    .recent-list { display: grid; gap: 12px; }
+    .recent-item { padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: #fff; }
+    .recent-head, .recent-title { display: flex; align-items: center; gap: 9px; }
+    .recent-title { min-width: 0; flex-wrap: wrap; }
+    .recent-signals { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+    .recent-head { justify-content: space-between; }
+    .recent-head time { color: var(--muted); font-size: 12px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      min-height: 24px;
+      padding: 0 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .badge-neutral { color: var(--muted); background: #eef1f5; }
+    .badge-positive { color: var(--positive); background: var(--positive-soft); }
+    .badge-negative { color: var(--negative); background: var(--negative-soft); }
+    .badge-resolved { color: var(--resolved); background: var(--resolved-soft); }
+    .badge-community {
+      border: 1px dashed rgba(115, 87, 197, .4);
+      color: var(--resolved);
+      background: #faf8ff;
+    }
+    .recent-meta { margin: 8px 0 11px; color: var(--muted); font-size: 11px; }
+    .message-preview {
+      display: grid;
+      grid-template-columns: 26px minmax(0, 1fr);
+      gap: 9px;
+      align-items: start;
+      margin-top: 8px;
+    }
+    .message-preview p {
+      display: -webkit-box;
+      overflow: hidden;
+      margin: 1px 0 0;
+      color: #3d475a;
+      white-space: pre-wrap;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 3;
+    }
+    .preview-label {
+      display: inline-grid;
+      width: 25px;
+      height: 25px;
+      place-items: center;
+      border-radius: 8px;
+      color: var(--brand);
+      background: var(--brand-soft);
+      font-size: 11px;
+      font-weight: 750;
+    }
+    .answer-label { color: var(--positive); background: var(--positive-soft); }
+    .privacy-note { margin: 18px 2px 0; color: var(--muted); font-size: 11px; text-align: right; }
+    @media (max-width: 1160px) {
+      .filter-grid { grid-template-columns: repeat(4, minmax(150px, 1fr)); }
+      .metrics { grid-template-columns: repeat(3, minmax(160px, 1fr)); }
+    }
+    @media (max-width: 820px) {
+      .page-shell { width: min(100% - 24px, 1440px); padding-top: 24px; }
+      .hero { align-items: flex-start; flex-direction: column; }
+      .hero-side { width: 100%; justify-content: space-between; }
+      .filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .methodology { grid-template-columns: 1fr; }
+      .dashboard-grid, .table-grid { grid-template-columns: 1fr; }
+      .chart-legend { flex-direction: column; gap: 4px; }
+    }
+    @media (max-width: 520px) {
+      .filter-grid, .metrics { grid-template-columns: 1fr; }
+      .filter-actions { flex-wrap: wrap; }
+      #load-status { width: 100%; }
+      .primary-button, .quiet-button { flex: 1; }
+      .panel, .filter-card { padding: 15px; }
+      .recent-head { align-items: flex-start; flex-direction: column; }
+      .privacy-note { text-align: left; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition: none !important; }
+    }
+  </style>
+  <script src="assets/dashboard-client.js" defer></script>
+</head>
+<body>
+  <main class="page-shell">
+    <header class="hero">
+      <div>
+        <p class="eyebrow">OpenClaw · Feedback Intelligence</p>
+        <h1>回答满意度与 Skill 分析</h1>
+        <p class="hero-copy">
+          聚合每位参与者在每条回答上的当前有效选择；卡片反馈优先，原生表情作为补充信号。
+          Agent 与 Skill 数据用于观察关联，不表示因果归因。
+        </p>
+      </div>
+      <div class="hero-side">
+        <span id="last-updated">等待首次加载</span>
+        <button id="refresh-button" class="icon-button" type="button">刷新数据</button>
+      </div>
+    </header>
+
+    <section class="filter-card" aria-label="分析筛选">
+      <form id="filter-form">
+        <div class="filter-grid">
+          <div class="field">
+            <label for="date-from">开始日期</label>
+            <input id="date-from" name="from" type="date">
+          </div>
+          <div class="field">
+            <label for="date-to">结束日期</label>
+            <input id="date-to" name="to" type="date">
+          </div>
+          <div class="field">
+            <label for="agent-filter">Agent</label>
+            <input id="agent-filter" name="agentId" type="text" maxlength="512" placeholder="例如 main">
+          </div>
+          <div class="field">
+            <label for="skill-filter">Skill</label>
+            <input id="skill-filter" name="skill" type="text" maxlength="512" placeholder="名称或 key">
+          </div>
+          <div class="field">
+            <label for="account-filter">飞书账号</label>
+            <input id="account-filter" name="accountId" type="text" maxlength="512" placeholder="account_id">
+          </div>
+          <div class="field">
+            <label for="chat-filter">群聊</label>
+            <input id="chat-filter" name="chatId" type="text" maxlength="1024" placeholder="chat_id">
+          </div>
+          <div class="field">
+            <label for="thread-filter">话题</label>
+            <input id="thread-filter" name="threadId" type="text" maxlength="1024" placeholder="thread_id">
+          </div>
+        </div>
+        <div class="filter-actions">
+          <span id="load-status" role="status" aria-live="polite"></span>
+          <div class="field">
+            <label for="limit-filter">最近记录数</label>
+            <input id="limit-filter" name="limit" type="number" min="1" max="100" value="20">
+          </div>
+          <button id="reset-button" class="quiet-button" type="button">重置</button>
+          <button class="primary-button" type="submit">应用筛选</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="metrics" aria-label="关键指标">
+      <article class="metric-card">
+        <div class="metric-label">回答总量</div>
+        <div id="metric-total" class="metric-value">—</div>
+        <div id="metric-total-detail" class="metric-detail">已完成回答</div>
+      </article>
+      <article class="metric-card">
+        <div class="metric-label">反馈覆盖率</div>
+        <div id="metric-coverage" class="metric-value">—</div>
+        <div id="metric-coverage-detail" class="metric-detail">有反馈的回答</div>
+      </article>
+      <article class="metric-card metric-participant">
+        <div class="metric-label">去重参与用户</div>
+        <div id="metric-participants" class="metric-value">—</div>
+        <div id="metric-participants-detail" class="metric-detail">筛选范围内去重</div>
+      </article>
+      <article class="metric-card metric-positive">
+        <div class="metric-label">回答满意选择率</div>
+        <div id="metric-helpful" class="metric-value">—</div>
+        <div id="metric-helpful-detail" class="metric-detail">有帮助或已解决 ÷ 全部反馈</div>
+      </article>
+      <article class="metric-card metric-resolved">
+        <div class="metric-label">提问人确认解决率</div>
+        <div id="metric-requester-resolved" class="metric-value">—</div>
+        <div id="metric-requester-resolved-detail" class="metric-detail">以提问人确认作为主口径</div>
+      </article>
+      <article class="metric-card metric-negative">
+        <div class="metric-label">需改进占比</div>
+        <div id="metric-negative" class="metric-value">—</div>
+        <div id="metric-negative-detail" class="metric-detail">需改进 ÷ 全部反馈</div>
+      </article>
+    </section>
+
+    <section class="methodology" aria-label="统计口径">
+      <div class="method-item">
+        <strong>三种反馈严格互斥</strong>
+        <span>同一用户对同一回答只保留“有帮助 / 已解决 / 需改进”中的当前一项。</span>
+      </div>
+      <div class="method-item">
+        <strong>解决结果以提问人为准</strong>
+        <span>其他成员的“已解决”保留为社区诊断信号，不代替提问人确认。</span>
+      </div>
+      <div class="method-item">
+        <strong>切换状态不删除历史</strong>
+        <span>新选择替换当前统计归类；每次点击仍以事件形式保留，便于审计。</span>
+      </div>
+    </section>
+
+    <section class="dashboard-grid">
+      <article class="panel">
+        <header class="panel-head">
+          <div>
+            <h2>回答满意度趋势</h2>
+            <p>满意选择率 =（有帮助 + 已解决）÷ 三类反馈总数</p>
+          </div>
+          <div class="chart-legend" aria-hidden="true">
+            <span class="legend-dot legend-positive">满意选择率</span>
+            <span class="legend-dot legend-coverage">覆盖率</span>
+          </div>
+        </header>
+        <svg id="trend-chart" viewBox="0 0 960 260" role="img" aria-label="满意选择率与反馈覆盖率趋势"></svg>
+      </article>
+      <article class="panel">
+        <header class="panel-head">
+          <div>
+            <h2>需改进原因</h2>
+            <p>仅统计每位参与者当前有效的负向原因</p>
+          </div>
+        </header>
+        <div id="reason-list"></div>
+      </article>
+    </section>
+
+    <section class="table-grid">
+      <article class="panel">
+        <header class="panel-head">
+          <div>
+            <h2>Agent 关联满意度</h2>
+            <p>反馈与 Agent 同现的关联观察，不表示因果归因</p>
+          </div>
+        </header>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Agent</th><th>回答</th><th>参与用户</th><th>反馈选择</th><th>满意选择率</th><th>提问人解决率</th></tr></thead>
+            <tbody id="agents-body"></tbody>
+          </table>
+        </div>
+      </article>
+      <article class="panel">
+        <header class="panel-head">
+          <div>
+            <h2>Skill 关联满意度</h2>
+            <p>统计成功读取 SKILL.md 的 Skill；反馈关联不代表该 Skill 单独造成结果</p>
+          </div>
+        </header>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Skill</th><th>回答</th><th>参与用户</th><th>反馈选择</th><th>满意选择率</th><th>提问人解决率</th></tr></thead>
+            <tbody id="skills-body"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <section class="panel">
+      <header class="panel-head">
+        <div>
+          <h2>最近回答</h2>
+          <p>并列展示社区中的有帮助、已解决与需改进信号，需改进项优先</p>
+        </div>
+      </header>
+      <div id="recent-list" class="recent-list"></div>
+    </section>
+    <p class="privacy-note">
+      原始飞书用户 ID 不入库；仅保存账号域哈希与有期限的显示信息。页面受 OpenClaw Gateway 身份校验保护。
+    </p>
+  </main>
+</body>
+</html>

@@ -18,14 +18,14 @@ import * as crypto from 'node:crypto';
 import type { ClawdbotConfig, RuntimeEnv } from 'openclaw/plugin-sdk';
 import type { HistoryEntry } from 'openclaw/plugin-sdk/reply-history';
 import { DEFAULT_GROUP_HISTORY_LIMIT } from 'openclaw/plugin-sdk/reply-history';
-import type { FeishuReactionCreatedEvent, MessageContext  } from '../types';
+import type { FeishuReactionCreatedEvent, MessageContext } from '../types';
 import { getLarkAccount } from '../../core/accounts';
 import { type FeishuMessageInfo, getMessageFeishu } from '../shared/message-lookup';
 import { getChatTypeFeishu, isThreadCapableGroup } from '../../core/chat-info-cache';
 import { larkLogger } from '../../core/lark-logger';
 import { resolveUserName } from './user-name-cache';
 import { dispatchToAgent } from './dispatch';
-import { resolveFeishuGroupConfig } from './policy';
+import { resolveFeishuGroupConfig, resolveFeishuOrdinaryGroupTopicReply, resolveFeishuTopicId } from './policy';
 
 const logger = larkLogger('inbound/reaction-handler');
 
@@ -40,8 +40,10 @@ export interface ReactionContext {
   chatId: string;
   /** Resolved chat type. */
   chatType: 'p2p' | 'group';
+  rootId?: string;
   /** Thread ID from the fetched message, if any. */
   threadId?: string;
+  topicReply: boolean;
   /** Whether the chat is thread-capable (topic or thread-mode group). */
   threadCapable?: boolean;
   /** Fetched message info used to build the synthetic event. */
@@ -120,7 +122,9 @@ export async function resolveReactionContext(params: {
 
   // 'own': only react to this bot's messages; 'all': also skip other bots' messages.
   if ((reactionMode === 'own' && !isBotMessage) || (reactionMode === 'all' && isOtherBotMessage)) {
-    log(`feishu[${accountId}]: reaction on ${isOtherBotMessage ? 'other bot' : 'non-bot'} message ${messageId}, skipping`);
+    log(
+      `feishu[${accountId}]: reaction on ${isOtherBotMessage ? 'other bot' : 'non-bot'} message ${messageId}, skipping`,
+    );
     return null;
   }
 
@@ -156,6 +160,26 @@ export async function resolveReactionContext(params: {
     }
   }
 
+  const groupConfig =
+    chatType === 'group' ? resolveFeishuGroupConfig({ cfg: account.config, groupId: effectiveChatId }) : undefined;
+  const defaultGroupConfig = chatType === 'group' ? account.config?.groups?.['*'] : undefined;
+  const topicReply =
+    chatType === 'group' &&
+    (await resolveFeishuOrdinaryGroupTopicReply({
+      cfg,
+      chatId: effectiveChatId,
+      accountId: accountId ?? account.accountId,
+      groupConfig,
+      defaultConfig: defaultGroupConfig,
+      accountFeishuCfg: account.config,
+    }));
+  const topicId = resolveFeishuTopicId({
+    topicReply,
+    rootId: msg.rootId,
+    threadId: msg.threadId,
+    messageId,
+  });
+
   // ---- Thread session: skip for thread-capable groups ----
   // The mget API does not return thread_id, so we cannot route the
   // synthetic event to the correct thread session. Skip reaction handling
@@ -174,7 +198,9 @@ export async function resolveReactionContext(params: {
   return {
     chatId: effectiveChatId,
     chatType,
-    threadId: msg.threadId,
+    rootId: msg.rootId,
+    threadId: topicReply ? topicId : msg.threadId,
+    topicReply,
     threadCapable,
     msg,
   };
@@ -228,6 +254,7 @@ export async function handleFeishuReaction(params: {
     resources: [],
     mentions: [],
     mentionAll: false,
+    rootId: preResolved.rootId,
     threadId: preResolved.threadId,
     rawMessage: {
       message_id: syntheticMessageId,
@@ -236,6 +263,7 @@ export async function handleFeishuReaction(params: {
       message_type: 'text',
       content: JSON.stringify({ text: syntheticText }),
       create_time: event.action_time ?? String(Date.now()),
+      root_id: preResolved.rootId,
       thread_id: preResolved.threadId,
     },
     rawSender: {
@@ -285,6 +313,8 @@ export async function handleFeishuReaction(params: {
       commandAuthorized: false,
       groupConfig,
       defaultGroupConfig,
+      topicReply: preResolved.topicReply,
+      topicId: preResolved.threadId,
       skipTyping: true,
     });
   } catch (err) {

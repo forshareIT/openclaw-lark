@@ -7,35 +7,22 @@
  * Handles control commands (/help, /reset, etc.) via plain-text delivery
  * and permission-error notifications via the streaming card flow.
  */
-
-import type { LarkClient } from '../../core/lark-client';
-import { larkLogger } from '../../core/lark-logger';
-import { ticketElapsed } from '../../core/lark-ticket';
-import { createFeishuReplyDispatcher } from '../../card/reply-dispatcher';
-import { startToolUseTraceRun } from '../../card/tool-use-trace-store';
-import { sendMessageFeishu } from '../outbound/send';
-import type { PermissionError } from './permission';
-import type { DispatchContext } from './dispatch-context';
-import { buildInboundPayload } from './dispatch-builders';
-
-const log = larkLogger('inbound/dispatch-commands');
-
+import * as lark_logger_1 from '../../core/lark-logger.js';
+import * as lark_ticket_1 from '../../core/lark-ticket.js';
+import * as reply_dispatcher_1 from '../../card/reply-dispatcher.js';
+import * as send_1 from '../outbound/send.js';
+import * as dispatch_builders_1 from './dispatch-builders.js';
+const log = (0, lark_logger_1.larkLogger)('inbound/dispatch-commands');
 // ---------------------------------------------------------------------------
 // Permission error notification
 // ---------------------------------------------------------------------------
-
 /**
  * Dispatch a permission-error notification to the agent so it can
  * inform the user about the missing Feishu API scope.
  */
-export async function dispatchPermissionNotification(
-  dc: DispatchContext,
-  permissionError: PermissionError,
-  replyToMessageId?: string,
-): Promise<void> {
+async function dispatchPermissionNotification(dc: any, permissionError: any, replyToMessageId: any) {
   const grantUrl = permissionError.grantUrl ?? '';
   const permissionNotifyBody = `[System: The bot encountered a Feishu API permission error. Please inform the user about this issue and provide the permission grant URL for the admin to authorize. Permission grant URL: ${grantUrl}]`;
-
   const permBody = dc.core.channel.reply.formatAgentEnvelope({
     channel: 'Feishu',
     from: dc.envelopeFrom,
@@ -43,8 +30,7 @@ export async function dispatchPermissionNotification(
     envelope: dc.envelopeOptions,
     body: permissionNotifyBody,
   });
-
-  const permCtx = buildInboundPayload(dc, {
+  const permCtx = (0, dispatch_builders_1.buildInboundPayload)(dc, {
     body: permBody,
     bodyForAgent: permissionNotifyBody,
     rawBody: permissionNotifyBody,
@@ -54,15 +40,12 @@ export async function dispatchPermissionNotification(
     messageSid: `${dc.ctx.messageId}:permission-error`,
     wasMentioned: false,
   });
-
-  startToolUseTraceRun(dc.threadSessionKey ?? dc.route.sessionKey);
-
   const {
     dispatcher: permDispatcher,
     replyOptions: permReplyOptions,
     markDispatchIdle: markPermIdle,
     markFullyComplete: markPermComplete,
-  } = createFeishuReplyDispatcher({
+  } = (0, reply_dispatcher_1.createFeishuReplyDispatcher)({
     cfg: dc.accountScopedCfg,
     agentId: dc.route.agentId,
     chatId: dc.ctx.chatId,
@@ -71,6 +54,7 @@ export async function dispatchPermissionNotification(
     accountId: dc.account.accountId,
     chatType: dc.ctx.chatType,
     replyInThread: dc.isThread,
+    feedbackEligible: false,
     toolUseDisplay: {
       mode: 'off',
       showToolUse: false,
@@ -78,54 +62,40 @@ export async function dispatchPermissionNotification(
       showFullPaths: false,
     },
   });
-
   dc.log(`feishu[${dc.account.accountId}]: dispatching permission error notification to agent`);
-
   await dc.core.channel.reply.dispatchReplyFromConfig({
     ctx: permCtx,
     cfg: dc.accountScopedCfg,
     dispatcher: permDispatcher,
     replyOptions: permReplyOptions,
   });
-
   await permDispatcher.waitForIdle();
   markPermComplete();
   markPermIdle();
 }
-
 // ---------------------------------------------------------------------------
 // System command dispatch
 // ---------------------------------------------------------------------------
-
 /**
  * Dispatch a system command (/help, /reset, etc.) via plain-text delivery.
  * No streaming card, no "Processing..." state.
  */
-export async function dispatchSystemCommand(
-  dc: DispatchContext,
-  ctxPayload: ReturnType<typeof LarkClient.runtime.channel.reply.finalizeInboundContext>,
-  replyToMessageId?: string,
-): Promise<void> {
+async function dispatchSystemCommand(dc: any, ctxPayload: any, replyToMessageId: any) {
   let delivered = false;
   const suppressToolDetails = isLifecycleSessionCommand(dc.ctx.content);
-
-  dc.log(
-    `feishu[${dc.account.accountId}]: detected system command, using plain-text dispatch`,
-  );
+  dc.log(`feishu[${dc.account.accountId}]: detected system command, using plain-text dispatch`);
   log.info('system command detected, plain-text dispatch');
-
   await dc.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
     ctx: ctxPayload,
     cfg: dc.accountScopedCfg,
     dispatcherOptions: {
-      deliver: async (payload, info) => {
+      deliver: async (payload: any, info: any) => {
         if (suppressToolDetails && info.kind === 'tool') {
           return;
         }
-
         const text = payload.text?.trim() ?? '';
         if (!text) return;
-        await sendMessageFeishu({
+        await (0, send_1.sendMessageFeishu)({
           cfg: dc.accountScopedCfg,
           to: dc.ctx.chatId,
           text,
@@ -135,26 +105,26 @@ export async function dispatchSystemCommand(
         });
         delivered = true;
       },
-      onSkip: (_payload, info) => {
+      onSkip: (_payload: any, info: any) => {
         if (info.reason !== 'silent') {
           dc.log(`feishu[${dc.account.accountId}]: command reply skipped (reason=${info.reason})`);
         }
       },
-      onError: (err, info) => {
+      onError: (err: any, info: any) => {
         dc.error(`feishu[${dc.account.accountId}]: command ${info.kind} reply failed: ${String(err)}`);
       },
     },
     replyOptions: {},
   });
-
   dc.log(`feishu[${dc.account.accountId}]: system command dispatched (delivered=${delivered})`);
-  log.info(`system command dispatched (delivered=${delivered}, elapsed=${ticketElapsed()}ms)`);
+  log.info(`system command dispatched (delivered=${delivered}, elapsed=${(0, lark_ticket_1.ticketElapsed)()}ms)`);
 }
-
-function isLifecycleSessionCommand(text: string | undefined): boolean {
+function isLifecycleSessionCommand(text: any) {
   if (!text) return false;
   const match = text.trim().match(/^\/([^\s@]+)/);
   if (!match) return false;
   const command = match[1]?.toLowerCase();
   return command === 'new' || command === 'reset';
 }
+
+export { dispatchPermissionNotification, dispatchSystemCommand };

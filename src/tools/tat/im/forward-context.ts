@@ -11,8 +11,8 @@ import type { OpenClawPluginApi } from 'openclaw/plugin-sdk';
 import { buildRandomTempFilePath } from 'openclaw/plugin-sdk/temp-path';
 import { getTicket } from '../../../core/lark-ticket';
 import { getLarkAccount } from '../../../core/accounts';
-import { getResolvedConfig, LarkClient } from '../../../core/lark-client';
-import { createToolContext, formatLarkError, json, registerTool, StringEnum } from '../../oapi/helpers';
+import { LarkClient, getResolvedConfig } from '../../../core/lark-client';
+import { StringEnum, createToolContext, formatLarkError, json, registerTool } from '../../oapi/helpers';
 import { getForwardContextPage, getForwardContextResource } from '../../../messaging/shared/forward-context-store';
 
 const LarkForwardContextSchema = Type.Object({

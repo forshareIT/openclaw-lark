@@ -30,7 +30,6 @@ import {
   unregisterActiveDispatcher,
 } from '../../channel/chat-queue';
 import { resolveToolUseDisplayConfig } from '../../card/tool-use-config';
-import { clearToolUseTraceRun, startToolUseTraceRun } from '../../card/tool-use-trace-store';
 import { isConversationStopIntent, isLikelyAbortText } from '../../channel/abort-detect';
 import { runWithBotPeerContext } from '../outbound/bot-peer-context';
 import { isCommentTarget } from '../../core/comment-target';
@@ -261,12 +260,6 @@ async function dispatchNormalMessage(
     sessionKey: effectiveSessionKey,
     body: dc.ctx.content,
   });
-  if (toolUseDisplay.showToolUse) {
-    startToolUseTraceRun(effectiveSessionKey);
-  } else {
-    clearToolUseTraceRun(effectiveSessionKey);
-  }
-
   if (
     isRecalledMessageOrTopic({
       accountId: dc.account.accountId,
@@ -283,19 +276,24 @@ async function dispatchNormalMessage(
     return;
   }
 
-  const { dispatcher, replyOptions, markDispatchIdle, markFullyComplete, abortCard } = createFeishuReplyDispatcher({
-    cfg: dc.accountScopedCfg,
-    agentId: dc.route.agentId,
-    chatId: dc.ctx.chatId,
-    sessionKey: effectiveSessionKey,
-    replyToMessageId: replyToMessageId ?? dc.ctx.messageId,
-    accountId: dc.account.accountId,
-    chatType: dc.ctx.chatType,
-    skipTyping,
-    replyInThread: routing.replyInThread,
-    threadId: routing.threadId,
-    toolUseDisplay,
-  });
+  const { dispatcher, replyOptions, markDispatchIdle, markFullyComplete, abortCard, suppressDelivery } =
+    createFeishuReplyDispatcher({
+      cfg: dc.accountScopedCfg,
+      agentId: dc.route.agentId,
+      chatId: dc.ctx.chatId,
+      sessionKey: effectiveSessionKey,
+      replyToMessageId: replyToMessageId ?? dc.ctx.messageId,
+      accountId: dc.account.accountId,
+      chatType: dc.ctx.chatType,
+      skipTyping,
+      replyInThread: routing.replyInThread,
+      threadId: routing.threadId,
+      sourceMessageId: dc.ctx.messageId,
+      sourceText: dc.ctx.content,
+      requesterId: dc.ctx.senderId,
+      skillFilter,
+      toolUseDisplay,
+    });
 
   // Create an AbortController so the abort fast-path can cancel the
   // underlying LLM request (not just the streaming card UI).
@@ -312,6 +310,7 @@ async function dispatchNormalMessage(
     threadId: dc.ctx.threadId,
     abortCard,
     abortController,
+    suppressDelivery,
   };
   if (!registerActiveDispatcher(queueKey, activeEntry)) {
     dc.log(

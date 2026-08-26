@@ -13,34 +13,16 @@
  * This provides a lightweight visual cue that the bot has acknowledged
  * the message and is working on a reply.
  */
-
-import type { OpenClawConfig } from 'openclaw/plugin-sdk';
-import { LarkClient } from '../../core/lark-client';
-import { normalizeMessageId } from '../../core/targets';
-import { isMessageUnavailableError, runWithMessageUnavailableGuard } from '../../core/message-unavailable';
-import { larkLogger } from '../../core/lark-logger';
-
-const log = larkLogger('outbound/typing');
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-/**
- * Tracks the state of an active typing indicator so it can be
- * removed later.
- */
-export interface TypingIndicatorState {
-  /** The message ID that the reaction was added to. */
-  messageId: string;
-  /** The reaction ID returned by the API, or null if the add failed. */
-  reactionId: string | null;
-}
-
+import * as lark_client_1 from '../../core/lark-client.js';
+import * as accounts_1 from '../../core/accounts.js';
+import * as targets_1 from '../../core/targets.js';
+import * as message_unavailable_1 from '../../core/message-unavailable.js';
+import * as lark_logger_1 from '../../core/lark-logger.js';
+import * as reactions_1 from './reactions.js';
+const log = (0, lark_logger_1.larkLogger)('outbound/typing');
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-
 /**
  * The emoji type used to represent the typing indicator.
  *
@@ -48,11 +30,31 @@ export interface TypingIndicatorState {
  * animation, making it a natural choice for a typing cue.
  */
 const TYPING_EMOJI_TYPE = 'Typing';
-
+/**
+ * Resolve the account-scoped typing indicator settings.
+ *
+ * Configuration normally passes through FeishuConfigSchema, but runtime config
+ * snapshots can come from older files or hot reloads. Keep this boundary
+ * defensive: only exact Feishu emoji identifiers are accepted, with the
+ * established "Typing" reaction as the safe fallback.
+ */
+function resolveTypingIndicatorConfig(cfg: any, accountId: any) {
+  const feishuCfg = (0, accounts_1.getLarkAccount)(cfg, accountId).config;
+  const enabled = feishuCfg?.typingIndicator !== false;
+  const configuredEmoji =
+    typeof feishuCfg?.typingIndicatorEmoji === 'string' ? feishuCfg.typingIndicatorEmoji.trim() : '';
+  const emojiType = reactions_1.VALID_FEISHU_EMOJI_TYPES.has(configuredEmoji) ? configuredEmoji : TYPING_EMOJI_TYPE;
+  if (configuredEmoji && emojiType === TYPING_EMOJI_TYPE && configuredEmoji !== TYPING_EMOJI_TYPE) {
+    log.warn(`Invalid typingIndicatorEmoji; falling back to Typing`, {
+      accountId,
+      configuredEmoji,
+    });
+  }
+  return { enabled, emojiType };
+}
 // ---------------------------------------------------------------------------
 // addTypingIndicator
 // ---------------------------------------------------------------------------
-
 /**
  * Add a typing indicator to a message by creating an emoji reaction.
  *
@@ -66,25 +68,21 @@ const TYPING_EMOJI_TYPE = 'Typing';
  * @param params.accountId - Optional account identifier for multi-account setups.
  * @returns A state object that should be passed to {@link removeTypingIndicator}.
  */
-export async function addTypingIndicator(params: {
-  cfg: OpenClawConfig;
-  messageId: string;
-  accountId?: string;
-}): Promise<TypingIndicatorState> {
+async function addTypingIndicator(params: any) {
   const { cfg, messageId, accountId } = params;
-
   // 规范化 message_id，处理合成 ID（如 "om_xxx:auth-complete"）
-  const normalizedId = normalizeMessageId(messageId);
-
-  const state: TypingIndicatorState = {
+  const normalizedId = (0, targets_1.normalizeMessageId)(messageId);
+  const state: any = {
     messageId: normalizedId, // 保存规范化后的 ID
     reactionId: null,
   };
-
+  const typingConfig = resolveTypingIndicatorConfig(cfg, accountId);
+  if (!typingConfig.enabled) {
+    return state;
+  }
   try {
-    const client = LarkClient.fromCfg(cfg, accountId).sdk;
-
-    const response = await runWithMessageUnavailableGuard({
+    const client = lark_client_1.LarkClient.fromCfg(cfg, accountId).sdk;
+    const response = await (0, message_unavailable_1.runWithMessageUnavailableGuard)({
       messageId: normalizedId,
       operation: 'im.messageReaction.create(typing)',
       fn: () =>
@@ -94,15 +92,14 @@ export async function addTypingIndicator(params: {
           },
           data: {
             reaction_type: {
-              emoji_type: TYPING_EMOJI_TYPE,
+              emoji_type: typingConfig.emojiType,
             },
           },
         }),
     });
-
     state.reactionId = response?.data?.reaction_id ?? null;
-  } catch (error) {
-    if (isMessageUnavailableError(error)) {
+  } catch (error: any) {
+    if ((0, message_unavailable_1.isMessageUnavailableError)(error)) {
       log.debug(`Skip add typing indicator for unavailable message`, { messageId: normalizedId });
       return state;
     }
@@ -113,14 +110,11 @@ export async function addTypingIndicator(params: {
       error: error instanceof Error ? error.message : error,
     });
   }
-
   return state;
 }
-
 // ---------------------------------------------------------------------------
 // removeTypingIndicator
 // ---------------------------------------------------------------------------
-
 /**
  * Remove a previously added typing indicator reaction from a message.
  *
@@ -132,24 +126,17 @@ export async function addTypingIndicator(params: {
  * @param params.state - The typing indicator state returned by {@link addTypingIndicator}.
  * @param params.accountId - Optional account identifier for multi-account setups.
  */
-export async function removeTypingIndicator(params: {
-  cfg: OpenClawConfig;
-  state: TypingIndicatorState;
-  accountId?: string;
-}): Promise<void> {
+async function removeTypingIndicator(params: any) {
   const { cfg, state, accountId } = params;
   const reactionId = state.reactionId;
-
   if (!reactionId) {
     // Nothing to remove -- the indicator was never added or the add
     // call did not return a reaction ID.
     return;
   }
-
   try {
-    const client = LarkClient.fromCfg(cfg, accountId).sdk;
-
-    await runWithMessageUnavailableGuard({
+    const client = lark_client_1.LarkClient.fromCfg(cfg, accountId).sdk;
+    await (0, message_unavailable_1.runWithMessageUnavailableGuard)({
       messageId: state.messageId,
       operation: 'im.messageReaction.delete(typing)',
       fn: () =>
@@ -160,8 +147,8 @@ export async function removeTypingIndicator(params: {
           },
         }),
     });
-  } catch (error) {
-    if (isMessageUnavailableError(error)) {
+  } catch (error: any) {
+    if ((0, message_unavailable_1.isMessageUnavailableError)(error)) {
       log.debug(`Skip remove typing indicator for unavailable message`, { messageId: state.messageId });
       return;
     }
@@ -174,3 +161,5 @@ export async function removeTypingIndicator(params: {
     });
   }
 }
+
+export { addTypingIndicator, removeTypingIndicator };

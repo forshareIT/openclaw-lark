@@ -7,67 +7,29 @@
  * Provides utilities to construct Feishu Interactive Message Cards for
  * different agent response states (thinking, streaming, complete, confirm).
  */
-
-import { optimizeMarkdownStyle } from './markdown-style';
-import type { FooterSessionMetrics } from './reply-dispatcher-types';
-import { EMPTY_TOOL_USE_PLACEHOLDER, type ToolUseDisplayStep } from './tool-use-display';
-
+import * as feedback_card_1 from '../feedback/card.js';
+import * as markdown_style_1 from './markdown-style.js';
+import * as tool_use_display_1 from './tool-use-display.js';
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-
 /**
  * Element ID used for the streaming text area in cards. The CardKit
  * `cardElement.content()` API targets this element for typewriter-effect
  * streaming updates.
  */
-export const STREAMING_ELEMENT_ID = 'streaming_content';
-export const REASONING_ELEMENT_ID = 'reasoning_content';
+const STREAMING_ELEMENT_ID = 'streaming_content';
+const REASONING_ELEMENT_ID = 'reasoning_content';
 const TOOL_USE_STEP_CONTENT_INDENT = '0px 0px 0px 22px';
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-export interface CardElement {
-  tag: string;
-  [key: string]: unknown;
-}
-
-export interface FeishuCard {
-  config: {
-    wide_screen_mode: boolean;
-    update_multi?: boolean;
-    locales?: string[];
-    summary?: { content: string };
-  };
-  header?: {
-    title: { tag: 'plain_text'; content: string; i18n_content?: Record<string, string> };
-    template: string;
-  };
-  elements: CardElement[];
-}
-
-export type CardState = 'thinking' | 'streaming' | 'complete' | 'confirm';
-
-export interface ConfirmData {
-  operationDescription: string;
-  pendingOperationId: string;
-  preview?: string;
-}
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
 // ---- Reasoning text utilities ----
 // Mirrors the logic in the framework's `splitTelegramReasoningText` and
 // related helpers from `plugin-sdk/telegram/reasoning-lane-coordinator`.
 // Those are not exported from the public plugin-sdk entry, so we replicate
 // the same detection/splitting logic here.
-
 const REASONING_PREFIX = 'Reasoning:\n';
-
 /**
  * Split a payload text into optional `reasoningText` and `answerText`.
  *
@@ -77,19 +39,13 @@ const REASONING_PREFIX = 'Reasoning:\n';
  *
  * Equivalent to the framework's `splitTelegramReasoningText()`.
  */
-export function splitReasoningText(text?: string): {
-  reasoningText?: string;
-  answerText?: string;
-} {
+function splitReasoningText(text: any) {
   if (typeof text !== 'string' || !text.trim()) return {};
-
   const trimmed = text.trim();
-
   // Case 1: "Reasoning:\n..." prefix — the entire payload is reasoning
   if (trimmed.startsWith(REASONING_PREFIX) && trimmed.length > REASONING_PREFIX.length) {
     return { reasoningText: cleanReasoningPrefix(trimmed) };
   }
-
   // Case 2: XML thinking tags — extract content and strip from answer
   const taggedReasoning = extractThinkingContent(text);
   const strippedAnswer = stripReasoningTags(text);
@@ -101,12 +57,11 @@ export function splitReasoningText(text?: string): {
     answerText: strippedAnswer || undefined,
   };
 }
-
 /**
  * Extract content from `<think>`, `<thinking>`, `<thought>` blocks.
  * Handles both closed and unclosed (streaming) tags.
  */
-function extractThinkingContent(text: string): string {
+function extractThinkingContent(text: any) {
   if (!text) return '';
   const scanRe = /<\s*(\/?)\s*(?:think(?:ing)?|thought|antthinking)\s*>/gi;
   let result = '';
@@ -126,12 +81,11 @@ function extractThinkingContent(text: string): string {
   }
   return result.trim();
 }
-
 /**
  * Strip reasoning blocks — both XML tags with their content and any
  * "Reasoning:\n" prefixed content.
  */
-export function stripReasoningTags(text: string): string {
+function stripReasoningTags(text: any) {
   // Strip complete XML blocks
   let result = text.replace(
     /<\s*(?:think(?:ing)?|thought|antthinking)\s*>[\s\S]*?<\s*\/\s*(?:think(?:ing)?|thought|antthinking)\s*>/gi,
@@ -143,50 +97,45 @@ export function stripReasoningTags(text: string): string {
   result = result.replace(/<\s*\/\s*(?:think(?:ing)?|thought|antthinking)\s*>/gi, '');
   return result.trim();
 }
-
 /**
  * Clean a "Reasoning:\n_italic_" formatted message back to plain text.
  * Strips the prefix and per-line italic markdown wrappers.
  */
-function cleanReasoningPrefix(text: string): string {
+function cleanReasoningPrefix(text: any) {
   let cleaned = text.replace(/^Reasoning:\s*/i, '');
   cleaned = cleaned
     .split('\n')
-    .map((line) => line.replace(/^_(.+)_$/, '$1'))
+    .map((line: any) => line.replace(/^_(.+)_$/, '$1'))
     .join('\n');
   return cleaned.trim();
 }
-
 /**
  * Format reasoning duration into a human-readable i18n pair.
  * e.g. { zh: "思考了 3.2s", en: "Thought for 3.2s" }
  */
-export function formatReasoningDuration(ms: number): { zh: string; en: string } {
+function formatReasoningDuration(ms: any) {
   const d = formatElapsed(ms);
   return { zh: `思考了 ${d}`, en: `Thought for ${d}` };
 }
-
 /**
  * Format tool-use duration into a human-readable i18n pair.
  */
-export function formatToolUseDuration(ms: number): { zh: string; en: string } {
+function formatToolUseDuration(ms: any) {
   const d = formatElapsed(ms);
   return { zh: `执行耗时 ${d}`, en: `Tool use for ${d}` };
 }
-
 /**
  * Format milliseconds into a human-readable duration string.
  */
-export function formatElapsed(ms: number): string {
+function formatElapsed(ms: any) {
   const seconds = ms / 1000;
   return seconds < 60 ? `${seconds.toFixed(1)}s` : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
 }
-
 /**
  * Build footer meta-info: notation-sized text with i18n support.
  * Error text is rendered in red; normal text uses default grey (notation).
  */
-function buildFooter(zhText: string, enText: string, isError?: boolean): CardElement[] {
+function buildFooter(zhText: any, enText: any, isError: any) {
   const zhContent = isError ? `<font color='red'>${zhText}</font>` : zhText;
   const enContent = isError ? `<font color='red'>${enText}</font>` : enText;
   return [
@@ -198,8 +147,7 @@ function buildFooter(zhText: string, enText: string, isError?: boolean): CardEle
     },
   ];
 }
-
-export function compactNumber(value: number): string {
+function compactNumber(value: any) {
   const abs = Math.abs(value);
   if (abs >= 1_000_000) {
     const m = value / 1_000_000;
@@ -211,29 +159,15 @@ export function compactNumber(value: number): string {
   }
   return `${Math.round(value)}`;
 }
-
-export function formatFooterRuntimeSegments(params: {
-  footer?: {
-    status?: boolean;
-    elapsed?: boolean;
-    tokens?: boolean;
-    cache?: boolean;
-    context?: boolean;
-    model?: boolean;
-  };
-  metrics?: FooterSessionMetrics;
-  elapsedMs?: number;
-  isError?: boolean;
-  isAborted?: boolean;
-}): { primaryZh: string[]; primaryEn: string[]; detailZh: string[]; detailEn: string[] } {
+function formatFooterRuntimeSegments(params: any) {
   const { footer, metrics, elapsedMs, isError, isAborted } = params;
-  const primaryZh: string[] = [];
-  const primaryEn: string[] = [];
-  const detailZh: string[] = [];
-  const detailEn: string[] = [];
-
+  const primaryZh: any = [];
+  const primaryEn: any = [];
+  const detailZh: any = [];
+  const detailEn: any = [];
+  let sessionZh = '';
+  let sessionEn = '';
   // --- Primary line: status, elapsed, model ---
-
   if (footer?.status) {
     if (isError) {
       primaryZh.push('出错');
@@ -246,13 +180,11 @@ export function formatFooterRuntimeSegments(params: {
       primaryEn.push('Completed');
     }
   }
-
   if (footer?.elapsed && elapsedMs != null) {
     const d = formatElapsed(elapsedMs);
     primaryZh.push(`耗时 ${d}`);
     primaryEn.push(`Elapsed ${d}`);
   }
-
   if (footer?.model && metrics?.model) {
     const model = metrics.model.trim();
     if (model) {
@@ -260,9 +192,7 @@ export function formatFooterRuntimeSegments(params: {
       primaryEn.push(model);
     }
   }
-
   // --- Detail line: tokens, cache, context ---
-
   if (footer?.tokens && metrics) {
     const inTokens = typeof metrics.inputTokens === 'number' ? Math.max(0, metrics.inputTokens) : undefined;
     const outTokens = typeof metrics.outputTokens === 'number' ? Math.max(0, metrics.outputTokens) : undefined;
@@ -273,7 +203,6 @@ export function formatFooterRuntimeSegments(params: {
       detailEn.push(`↑ ${inLabel} ↓ ${outLabel}`);
     }
   }
-
   if (footer?.cache && metrics) {
     const read = typeof metrics.cacheRead === 'number' ? Math.max(0, metrics.cacheRead) : undefined;
     const write = typeof metrics.cacheWrite === 'number' ? Math.max(0, metrics.cacheWrite) : undefined;
@@ -287,7 +216,6 @@ export function formatFooterRuntimeSegments(params: {
       detailEn.push(`Cache ${left}/${right} (${hit}%)`);
     }
   }
-
   if (footer?.context && metrics) {
     const freshTotal = metrics.totalTokensFresh === false ? undefined : metrics.totalTokens;
     const total = typeof freshTotal === 'number' ? Math.max(0, freshTotal) : undefined;
@@ -301,43 +229,26 @@ export function formatFooterRuntimeSegments(params: {
       detailEn.push(`Context ${totalLabel}/${ctxLabel} (${pctLabel})`);
     }
   }
-
-  return { primaryZh, primaryEn, detailZh, detailEn };
+  if (footer?.sessionId && metrics?.sessionId) {
+    const sessionId = metrics.sessionId
+      .trim()
+      .replace(/[^A-Za-z0-9._:-]/g, '')
+      .slice(0, 128);
+    if (sessionId) {
+      sessionZh = `会话 ID：\`${sessionId}\``;
+      sessionEn = `Session ID: \`${sessionId}\``;
+    }
+  }
+  return { primaryZh, primaryEn, detailZh, detailEn, sessionZh, sessionEn };
 }
-
 // ---------------------------------------------------------------------------
 // buildCardContent
 // ---------------------------------------------------------------------------
-
 /**
  * Build a full Feishu Interactive Message Card JSON object for the
  * given state.
  */
-export function buildCardContent(
-  state: CardState,
-  data: {
-    text?: string;
-    reasoningText?: string;
-    reasoningElapsedMs?: number;
-    toolUseSteps?: ToolUseDisplayStep[];
-    toolUseTitleSuffix?: { zh: string; en: string };
-    toolUseElapsedMs?: number;
-    showToolUse?: boolean;
-    confirmData?: ConfirmData;
-    elapsedMs?: number;
-    isError?: boolean;
-    isAborted?: boolean;
-    footer?: {
-      status?: boolean;
-      elapsed?: boolean;
-      tokens?: boolean;
-      cache?: boolean;
-      context?: boolean;
-      model?: boolean;
-    };
-    footerMetrics?: FooterSessionMetrics;
-  } = {},
-): FeishuCard {
+function buildCardContent(state: any, data: any = {}) {
   switch (state) {
     case 'thinking':
       return buildThinkingCard();
@@ -351,6 +262,7 @@ export function buildCardContent(
     case 'complete':
       return buildCompleteCard({
         text: data.text ?? '',
+        progressText: data.progressText,
         elapsedMs: data.elapsedMs,
         isError: data.isError,
         reasoningText: data.reasoningText,
@@ -362,19 +274,18 @@ export function buildCardContent(
         isAborted: data.isAborted,
         footer: data.footer,
         footerMetrics: data.footerMetrics,
+        feedback: data.feedback,
       });
     case 'confirm':
-      return buildConfirmCard(data.confirmData!);
+      return buildConfirmCard(data.confirmData);
     default:
       throw new Error(`Unknown card state: ${state}`);
   }
 }
-
 // ---------------------------------------------------------------------------
 // Private card builders
 // ---------------------------------------------------------------------------
-
-function buildThinkingCard(): FeishuCard {
+function buildThinkingCard() {
   return {
     config: { wide_screen_mode: true, update_multi: true, locales: ['zh_cn', 'en_us'] },
     elements: [
@@ -386,20 +297,10 @@ function buildThinkingCard(): FeishuCard {
     ],
   };
 }
-
-function buildStreamingCard(
-  partialText: string,
-  params: {
-    showToolUse?: boolean;
-    toolUseSteps?: ToolUseDisplayStep[];
-    toolUseTitleSuffix?: { zh: string; en: string };
-    reasoningText?: string;
-  } = {},
-): FeishuCard {
+function buildStreamingCard(partialText: any, params: any = {}) {
   const { showToolUse = true, toolUseSteps, toolUseTitleSuffix, reasoningText } = params;
-  const elements: CardElement[] = [];
+  const elements: any = [];
   const hasToolUse = Boolean(toolUseSteps?.length);
-
   if (showToolUse) {
     elements.push(
       hasToolUse
@@ -410,7 +311,6 @@ function buildStreamingCard(
         : buildStreamingToolUsePendingPanel(),
     );
   }
-
   if (!partialText && reasoningText) {
     // Reasoning phase: show reasoning content in notation style
     elements.push({
@@ -426,39 +326,18 @@ function buildStreamingCard(
     // Answer phase: show answer content only
     elements.push({
       tag: 'markdown',
-      content: optimizeMarkdownStyle(partialText),
+      content: (0, markdown_style_1.optimizeMarkdownStyle)(partialText),
     });
   }
-
   return {
     config: { wide_screen_mode: true, update_multi: true, locales: ['zh_cn', 'en_us'] },
     elements,
   };
 }
-
-function buildCompleteCard(params: {
-  text: string;
-  elapsedMs?: number;
-  isError?: boolean;
-  reasoningText?: string;
-  reasoningElapsedMs?: number;
-  toolUseSteps?: ToolUseDisplayStep[];
-  toolUseTitleSuffix?: { zh: string; en: string };
-  toolUseElapsedMs?: number;
-  showToolUse?: boolean;
-  isAborted?: boolean;
-  footer?: {
-    status?: boolean;
-    elapsed?: boolean;
-    tokens?: boolean;
-    cache?: boolean;
-    context?: boolean;
-    model?: boolean;
-  };
-  footerMetrics?: FooterSessionMetrics;
-}): FeishuCard {
+function buildCompleteCard(params: any) {
   const {
     text,
+    progressText,
     elapsedMs,
     isError,
     reasoningText,
@@ -470,9 +349,9 @@ function buildCompleteCard(params: {
     isAborted,
     footer,
     footerMetrics,
+    feedback,
   } = params;
-  const elements: CardElement[] = [];
-
+  const elements: any = [];
   if (showToolUse) {
     elements.push(
       buildToolUsePanel({
@@ -482,7 +361,40 @@ function buildCompleteCard(params: {
       }),
     );
   }
-
+  if (progressText) {
+    elements.push({
+      tag: 'collapsible_panel',
+      expanded: false,
+      header: {
+        title: {
+          tag: 'markdown',
+          content: '💬 Progress updates',
+          i18n_content: {
+            zh_cn: '💬 过程更新',
+            en_us: '💬 Progress updates',
+          },
+        },
+        vertical_align: 'center',
+        icon: {
+          tag: 'standard_icon',
+          token: 'down-small-ccm_outlined',
+          size: '16px 16px',
+        },
+        icon_position: 'follow_text',
+        icon_expanded_angle: -180,
+      },
+      border: { color: 'grey', corner_radius: '5px' },
+      vertical_spacing: '8px',
+      padding: '8px 8px 8px 8px',
+      elements: [
+        {
+          tag: 'markdown',
+          content: (0, markdown_style_1.optimizeMarkdownStyle)(progressText),
+          text_size: 'notation',
+        },
+      ],
+    });
+  }
   // Collapsible reasoning panel (before main content)
   if (reasoningText) {
     const dur = reasoningElapsedMs ? formatReasoningDuration(reasoningElapsedMs) : null;
@@ -521,13 +433,11 @@ function buildCompleteCard(params: {
       ],
     });
   }
-
   // Full text content
   elements.push({
     tag: 'markdown',
-    content: optimizeMarkdownStyle(text),
+    content: (0, markdown_style_1.optimizeMarkdownStyle)(text),
   });
-
   // Footer meta-info: split into two lines for readability.
   // Line 1 (primary): status · elapsed · model
   // Line 2 (detail):  tokens · cache · context
@@ -538,9 +448,8 @@ function buildCompleteCard(params: {
     isError,
     isAborted,
   });
-
-  const footerZhLines: string[] = [];
-  const footerEnLines: string[] = [];
+  const footerZhLines: any = [];
+  const footerEnLines: any = [];
   if (fp.primaryZh.length > 0) {
     footerZhLines.push(fp.primaryZh.join(' · '));
     footerEnLines.push(fp.primaryEn.join(' · '));
@@ -549,24 +458,29 @@ function buildCompleteCard(params: {
     footerZhLines.push(fp.detailZh.join(' · '));
     footerEnLines.push(fp.detailEn.join(' · '));
   }
+  if (fp.sessionZh) {
+    footerZhLines.push(fp.sessionZh);
+    footerEnLines.push(fp.sessionEn);
+  }
   if (footerZhLines.length > 0) {
     elements.push(...buildFooter(footerZhLines.join('\n'), footerEnLines.join('\n'), isError));
   }
-
+  // Answer feedback belongs to this exact answer card/turn. It is appended
+  // only by the successful terminal path; no extra Feishu message is sent.
+  if (feedback?.turnId) {
+    elements.push(...(0, feedback_card_1.buildFeedbackElements)(feedback.turnId, feedback.selected));
+  }
   // Use the answer text as the feed preview summary.
   // Strip markdown syntax so the preview reads as plain text.
   const summaryText = text.replace(/[*_`#>[\]()~]/g, '').trim();
   const summary = summaryText ? { content: summaryText.slice(0, 120) } : undefined;
-
   return {
     config: { wide_screen_mode: true, update_multi: true, locales: ['zh_cn', 'en_us'], summary },
     elements,
   };
 }
-
-function buildConfirmCard(confirmData: ConfirmData): FeishuCard {
-  const elements: CardElement[] = [];
-
+function buildConfirmCard(confirmData: any) {
+  const elements: any = [];
   // Operation description
   elements.push({
     tag: 'div',
@@ -575,7 +489,6 @@ function buildConfirmCard(confirmData: ConfirmData): FeishuCard {
       content: confirmData.operationDescription,
     },
   });
-
   // Preview (if available)
   if (confirmData.preview) {
     elements.push({ tag: 'hr' });
@@ -587,7 +500,6 @@ function buildConfirmCard(confirmData: ConfirmData): FeishuCard {
       },
     });
   }
-
   // Confirm / Reject / Preview buttons
   elements.push({ tag: 'hr' });
   elements.push({
@@ -615,12 +527,12 @@ function buildConfirmCard(confirmData: ConfirmData): FeishuCard {
         ? []
         : [
             {
-              tag: 'button' as const,
+              tag: 'button',
               text: {
-                tag: 'plain_text' as const,
+                tag: 'plain_text',
                 content: 'Preview',
               },
-              type: 'default' as const,
+              type: 'default',
               value: {
                 action: 'preview_write',
                 operation_id: confirmData.pendingOperationId,
@@ -629,7 +541,6 @@ function buildConfirmCard(confirmData: ConfirmData): FeishuCard {
           ]),
     ],
   });
-
   return {
     config: { wide_screen_mode: true, update_multi: true },
     header: {
@@ -642,11 +553,9 @@ function buildConfirmCard(confirmData: ConfirmData): FeishuCard {
     elements,
   };
 }
-
 // ---------------------------------------------------------------------------
 // toCardKit2
 // ---------------------------------------------------------------------------
-
 /**
  * Convert an old-format FeishuCard to CardKit JSON 2.0 format.
  * JSON 2.0 uses `body.elements` instead of top-level `elements`.
@@ -655,38 +564,32 @@ function buildConfirmCard(confirmData: ConfirmData): FeishuCard {
  * Build the initial CardKit 2.0 streaming card with a loading icon.
  * Optionally includes a tool-use pending panel above the streaming area.
  */
-export function buildStreamingThinkingCard(showToolUse = true): Record<string, unknown> {
+function buildStreamingThinkingCard(showToolUse: any = true) {
   return buildStreamingPreAnswerCard({ showToolUse });
 }
-
 /**
  * Build a CardKit 2.0 card for the pre-answer streaming phase.
  * Used both for the initial card and for live updates during tool calls.
  */
-export function buildStreamingPreAnswerCard(params: {
-  steps?: ToolUseDisplayStep[];
-  elapsedMs?: number;
-  showToolUse?: boolean;
-}): Record<string, unknown> {
-  const { steps, elapsedMs, showToolUse = true } = params;
+function buildStreamingPreAnswerCard(params: any) {
+  const { steps, titleSuffix, elapsedMs, showToolUse = true, streamingText = '' } = params;
   const hasSteps = Boolean(steps?.length);
-  const elements: unknown[] = [];
-
+  const elements: any = [];
   if (showToolUse) {
     elements.push(
-      hasSteps ? buildStreamingToolUseActivePanel({ steps: steps!, elapsedMs }) : buildStreamingToolUsePendingPanel(),
+      hasSteps
+        ? buildStreamingToolUseActivePanel({ steps: steps, titleSuffix, elapsedMs })
+        : buildStreamingToolUsePendingPanel(),
     );
   }
-
   elements.push({
     tag: 'markdown',
-    content: '',
+    content: streamingText,
     text_align: 'left',
     text_size: 'normal_v2',
     margin: '0px 0px 0px 0px',
     element_id: STREAMING_ELEMENT_ID,
   });
-
   elements.push({
     tag: 'markdown',
     content: ' ',
@@ -697,7 +600,6 @@ export function buildStreamingPreAnswerCard(params: {
     },
     element_id: 'loading_icon',
   });
-
   return {
     schema: '2.0',
     config: {
@@ -711,27 +613,26 @@ export function buildStreamingPreAnswerCard(params: {
     body: { elements },
   };
 }
-
 /**
  * Build the collapsible panel for the active pre-answer phase.
  * Used by buildStreamingPreAnswerCard when at least one step exists.
  */
-function buildStreamingToolUseActivePanel(params: { steps: ToolUseDisplayStep[]; elapsedMs?: number }): CardElement {
-  const { steps, elapsedMs } = params;
-  const enParts = ['Tool use'];
-  const zhParts = ['工具执行'];
-
-  if (steps.length > 0) {
+function buildStreamingToolUseActivePanel(params: any) {
+  const { steps, titleSuffix, elapsedMs } = params;
+  const enParts: any = ['Tool use'];
+  const zhParts: any = ['工具执行'];
+  if (titleSuffix) {
+    enParts.push(titleSuffix.en);
+    zhParts.push(titleSuffix.zh);
+  } else if (steps.length > 0) {
     enParts.push(`${steps.length} step${steps.length === 1 ? '' : 's'}`);
     zhParts.push(`${steps.length} 步`);
   }
-
   if (elapsedMs != null && elapsedMs > 0) {
     const d = formatElapsed(elapsedMs);
     enParts.push(`(${d})`);
     zhParts.push(`(${d})`);
   }
-
   return {
     tag: 'collapsible_panel',
     expanded: true,
@@ -759,12 +660,11 @@ function buildStreamingToolUseActivePanel(params: { steps: ToolUseDisplayStep[];
     border: { color: 'grey', corner_radius: '5px' },
     vertical_spacing: '4px',
     padding: '8px 8px 8px 8px',
-    elements: steps.flatMap((step) => buildToolUseStepElements(step)),
+    elements: steps.flatMap((step: any) => buildToolUseStepElements(step)),
   };
 }
-
-export function toCardKit2(card: FeishuCard): Record<string, unknown> {
-  const result: Record<string, unknown> = {
+function toCardKit2(card: any) {
+  const result: any = {
     schema: '2.0',
     config: card.config,
     body: { elements: card.elements },
@@ -772,8 +672,7 @@ export function toCardKit2(card: FeishuCard): Record<string, unknown> {
   if (card.header) result.header = card.header;
   return result;
 }
-
-function buildStreamingToolUsePendingPanel(): CardElement {
+function buildStreamingToolUsePendingPanel() {
   return {
     tag: 'collapsible_panel',
     expanded: false,
@@ -804,26 +703,19 @@ function buildStreamingToolUsePendingPanel(): CardElement {
     elements: [],
   };
 }
-
-function buildToolUsePanel(params: {
-  toolUseSteps?: ToolUseDisplayStep[];
-  toolUseElapsedMs?: number;
-  titleSuffix?: { zh: string; en: string };
-}): CardElement {
+function buildToolUsePanel(params: any) {
   const { toolUseSteps = [], toolUseElapsedMs, titleSuffix } = params;
   const duration = toolUseElapsedMs ? formatToolUseDuration(toolUseElapsedMs) : null;
-  const zhTitleParts = [duration?.zh ?? '工具执行'];
-  const enTitleParts = [duration?.en ?? 'Tool use'];
+  const zhTitleParts: any = [duration?.zh ?? '工具执行'];
+  const enTitleParts: any = [duration?.en ?? 'Tool use'];
   if (titleSuffix) {
     zhTitleParts.push(titleSuffix.zh);
     enTitleParts.push(titleSuffix.en);
   }
-
   const stepElements =
     toolUseSteps.length > 0
-      ? toolUseSteps.flatMap((step) => buildToolUseStepElements(step))
+      ? toolUseSteps.flatMap((step: any) => buildToolUseStepElements(step))
       : [buildToolUsePlaceholder()];
-
   return {
     tag: 'collapsible_panel',
     expanded: false,
@@ -854,9 +746,8 @@ function buildToolUsePanel(params: {
     elements: stepElements,
   };
 }
-
-function buildToolUseStepElements(step: ToolUseDisplayStep): CardElement[] {
-  const elements: CardElement[] = [buildToolUseStepTitleElement(step)];
+function buildToolUseStepElements(step: any) {
+  const elements: any = [buildToolUseStepTitleElement(step)];
   const detailElement = buildToolUseStepDetailElement(step);
   if (detailElement) {
     elements.push(detailElement);
@@ -867,10 +758,9 @@ function buildToolUseStepElements(step: ToolUseDisplayStep): CardElement[] {
   }
   return elements;
 }
-
-function buildToolUsePlaceholder(labels?: { zh: string; en: string }): CardElement {
+function buildToolUsePlaceholder(labels: any = {}) {
   const zh = labels?.zh ?? '暂无工具步骤';
-  const en = labels?.en ?? EMPTY_TOOL_USE_PLACEHOLDER;
+  const en = labels?.en ?? tool_use_display_1.EMPTY_TOOL_USE_PLACEHOLDER;
   return {
     tag: 'div',
     text: {
@@ -885,8 +775,7 @@ function buildToolUsePlaceholder(labels?: { zh: string; en: string }): CardEleme
     },
   };
 }
-
-function buildToolUseStepTitleElement(step: ToolUseDisplayStep): CardElement {
+function buildToolUseStepTitleElement(step: any) {
   return {
     tag: 'div',
     icon: {
@@ -901,16 +790,14 @@ function buildToolUseStepTitleElement(step: ToolUseDisplayStep): CardElement {
     },
   };
 }
-
-function buildToolUseStepTitleMarkdown(step: ToolUseDisplayStep): string {
+function buildToolUseStepTitleMarkdown(step: any) {
   const status = formatToolUseStepStatus(step.status);
-  return optimizeMarkdownStyle(
+  return (0, markdown_style_1.optimizeMarkdownStyle)(
     `**${escapeToolUseMarkdownText(step.title)}** · <font color='${status.color}'>${status.label}</font>`,
     1,
   );
 }
-
-function buildToolUseStepDetailElement(step: ToolUseDisplayStep): CardElement | undefined {
+function buildToolUseStepDetailElement(step: any) {
   const detail = step.detail?.trim();
   if (!detail) return undefined;
   return {
@@ -924,8 +811,7 @@ function buildToolUseStepDetailElement(step: ToolUseDisplayStep): CardElement | 
     },
   };
 }
-
-function buildToolUseStepOutputElement(step: ToolUseDisplayStep): CardElement | undefined {
+function buildToolUseStepOutputElement(step: any) {
   const content = buildToolUseStepOutputMarkdown(step);
   if (!content) return undefined;
   return {
@@ -938,10 +824,8 @@ function buildToolUseStepOutputElement(step: ToolUseDisplayStep): CardElement | 
     },
   };
 }
-
-function buildToolUseStepOutputMarkdown(step: ToolUseDisplayStep): string | undefined {
-  const lines: string[] = [];
-
+function buildToolUseStepOutputMarkdown(step: any) {
+  const lines: any = [];
   if (step.errorBlock) {
     lines.push('**Error**');
     lines.push(formatToolUseCodeBlock(step.errorBlock.content, step.errorBlock.language));
@@ -949,12 +833,10 @@ function buildToolUseStepOutputMarkdown(step: ToolUseDisplayStep): string | unde
     lines.push('**Result**');
     lines.push(formatToolUseCodeBlock(step.resultBlock.content, step.resultBlock.language));
   }
-
   if (lines.length === 0) return undefined;
-  return optimizeMarkdownStyle(lines.join('\n'), 1);
+  return (0, markdown_style_1.optimizeMarkdownStyle)(lines.join('\n'), 1);
 }
-
-function formatToolUseStepStatus(status: ToolUseDisplayStep['status']): { label: string; color: string } {
+function formatToolUseStepStatus(status: any) {
   switch (status) {
     case 'running':
       return { label: 'Running', color: 'turquoise' };
@@ -965,18 +847,31 @@ function formatToolUseStepStatus(status: ToolUseDisplayStep['status']): { label:
       return { label: 'Succeeded', color: 'green' };
   }
 }
-
-function formatToolUseCodeBlock(content: string, language: 'json' | 'text'): string {
+function formatToolUseCodeBlock(content: any, language: any) {
   const normalized = content.replace(/\r\n/g, '\n').trim();
   const fence = '`'.repeat(Math.max(3, longestBacktickRun(normalized) + 1));
   return `${fence}${language}\n${normalized}\n${fence}`;
 }
-
-function longestBacktickRun(value: string): number {
+function longestBacktickRun(value: any) {
   const matches = value.match(/`+/g) ?? [];
-  return matches.reduce((max, run) => Math.max(max, run.length), 0);
+  return matches.reduce((max: any, run: any) => Math.max(max, run.length), 0);
 }
-
-function escapeToolUseMarkdownText(value: string): string {
+function escapeToolUseMarkdownText(value: any) {
   return value.replace(/\\/g, '\\\\').replace(/([`*_{}[\]<>])/g, '\\$1');
 }
+
+export {
+  splitReasoningText,
+  stripReasoningTags,
+  formatReasoningDuration,
+  formatToolUseDuration,
+  formatElapsed,
+  compactNumber,
+  formatFooterRuntimeSegments,
+  buildCardContent,
+  buildStreamingThinkingCard,
+  buildStreamingPreAnswerCard,
+  toCardKit2,
+  STREAMING_ELEMENT_ID,
+  REASONING_ELEMENT_ID,
+};

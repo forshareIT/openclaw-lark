@@ -12,6 +12,7 @@
 import type { ClawdbotConfig } from 'openclaw/plugin-sdk';
 import type { ReplyDispatcher } from 'openclaw/plugin-sdk/reply-runtime';
 import type { FeishuFooterConfig } from '../core/types';
+import type { ResolvedFeedbackConfig } from '../feedback/store';
 import type { ToolUseDisplayConfig } from './tool-use-config';
 
 // ---------------------------------------------------------------------------
@@ -83,6 +84,15 @@ export interface StreamingTextState {
   lastFlushedText: string;
 }
 
+export type ProgressDisplayMode = 'off' | 'live' | 'live-and-collapsed';
+
+export interface ProgressState {
+  completedText: string;
+  itemOrder: string[];
+  itemsById: Map<string, string>;
+  nextLegacyId: number;
+}
+
 export interface CardKitState {
   cardKitCardId: string | null;
   originalCardKitCardId: string | null;
@@ -112,7 +122,8 @@ export const THROTTLE_CONSTANTS = {
   REASONING_STATUS_MS: 1500,
 } as const;
 
-export const EMPTY_REPLY_FALLBACK_TEXT = 'Done.';
+export const EMPTY_REPLY_FALLBACK_TEXT =
+  '未生成可展示的最终答复。请使用下方会话 ID 排查。\n\nNo visible final response was produced.';
 
 // ---------------------------------------------------------------------------
 // Factory params and result
@@ -134,6 +145,11 @@ export interface CreateFeishuReplyDispatcherParams {
   replyInThread?: boolean;
   /** Thread root id when the reply lives inside a thread; used for sentinel keying. */
   threadId?: string;
+  sourceMessageId?: string;
+  sourceText?: string;
+  requesterId?: string;
+  skillFilter?: string[];
+  feedbackEligible?: boolean;
   toolUseDisplay: ToolUseDisplayConfig;
 }
 
@@ -151,6 +167,7 @@ export interface FeishuReplyDispatcherResult {
   markDispatchIdle: () => void;
   markFullyComplete: () => void;
   abortCard: () => Promise<void>;
+  suppressDelivery: (reason?: string) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +183,7 @@ export interface FooterSessionMetrics {
   totalTokensFresh?: boolean;
   contextTokens?: number;
   model?: string;
+  sessionId?: string;
 }
 
 export interface StreamingCardDeps {
@@ -177,5 +195,21 @@ export interface StreamingCardDeps {
   replyToMessageId: string | undefined;
   replyInThread: boolean | undefined;
   toolUseDisplay: ToolUseDisplayConfig;
+  progressDisplay: ProgressDisplayMode;
   resolvedFooter: Required<FeishuFooterConfig>;
+  feedback?: {
+    turnId: string;
+    accountId: string;
+    agentId: string;
+    sessionKey: string;
+    chatId: string;
+    chatType?: 'p2p' | 'group';
+    threadId?: string;
+    sourceMessageId?: string;
+    sourceText?: string;
+    requesterId?: string;
+    eligibleSkills: string[];
+    config: ResolvedFeedbackConfig;
+    startedAt: number;
+  };
 }

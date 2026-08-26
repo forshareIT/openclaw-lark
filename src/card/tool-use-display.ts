@@ -1,20 +1,9 @@
-/**
- * Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
- * SPDX-License-Identifier: MIT
- *
- * Structured tool-use display for Lark/Feishu cards.
- */
-
-import type { ToolUseTraceStep } from './tool-use-trace-store';
-import { normalizeToolName, redactInlineSecrets } from './reasoning-utils';
-
+import type { ToolUseTraceStep } from './tool-use-trace-store.js';
 export type ToolUseStepStatus = ToolUseTraceStep['status'];
-
 export interface ToolUseDisplayBlock {
   language: 'json' | 'text';
   content: string;
 }
-
 export interface ToolUseDisplayStep {
   title: string;
   detail?: string;
@@ -23,49 +12,25 @@ export interface ToolUseDisplayStep {
   resultBlock?: ToolUseDisplayBlock;
   errorBlock?: ToolUseDisplayBlock;
 }
-
 export interface ToolUseDisplayResult {
   content: string;
   stepCount: number;
+  displayedStepCount: number;
+  omittedStepCount: number;
   steps: ToolUseDisplayStep[];
 }
 
-export const EMPTY_TOOL_USE_PLACEHOLDER = 'No tool steps available';
-
-type SanitizerKind = 'skill' | 'path' | 'search' | 'url' | 'command' | 'generic';
-type SummarySource = 'matched' | 'code' | 'quoted' | 'url' | 'line';
-
-interface ToolDescriptor {
-  aliases: string[];
-  iconToken: string;
-  title: string;
-  sanitizer: SanitizerKind;
-  paramKeys?: string[];
-  summaryPatterns?: RegExp[];
-  summaryPreference?: SummarySource[];
-  detailFromParams?: (params: Record<string, unknown>) => string | undefined;
-}
-
-interface ToolStepSource {
-  toolName?: string;
-  params?: Record<string, unknown>;
-  summaryText?: string;
-  result?: unknown;
-  error?: string;
-  durationMs?: number;
-  status?: ToolUseStepStatus;
-}
-
-interface SummarySignals {
-  line: string;
-  matched?: string;
-  code?: string;
-  quoted?: string;
-  url?: string;
-}
-
-const DEFAULT_SUMMARY_PREFERENCE: SummarySource[] = ['matched', 'code', 'quoted', 'url', 'line'];
-const TOOL_DESCRIPTORS: ToolDescriptor[] = [
+/**
+ * Copyright (c) 2026 ByteDance Ltd. and/or its affiliates
+ * SPDX-License-Identifier: MIT
+ *
+ * Structured tool-use display for Lark/Feishu cards.
+ */
+import * as reasoning_utils_1 from './reasoning-utils.js';
+const EMPTY_TOOL_USE_PLACEHOLDER = 'No tool steps available';
+const MAX_VISIBLE_TOOL_USE_STEPS = 20;
+const DEFAULT_SUMMARY_PREFERENCE: any = ['matched', 'code', 'quoted', 'url', 'line'];
+const TOOL_DESCRIPTORS: any = [
   {
     aliases: ['skill'],
     iconToken: 'app-default_outlined',
@@ -115,7 +80,7 @@ const TOOL_DESCRIPTORS: ToolDescriptor[] = [
     iconToken: 'doc-search_outlined',
     title: 'Search text',
     sanitizer: 'generic',
-    detailFromParams: (params) => buildPatternDetail(params, { includeTarget: true }),
+    detailFromParams: (params: any) => buildPatternDetail(params, { includeTarget: true }),
     summaryPatterns: [/^(?:search\s+text(?:\s+by\s+pattern)?|grep)\s+(.+)$/i],
   },
   {
@@ -167,36 +132,40 @@ const TOOL_DESCRIPTORS: ToolDescriptor[] = [
     paramKeys: ['target', 'subject', 'description'],
   },
 ];
-
-export function normalizeToolUseDisplay(params: {
-  traceSteps?: ToolUseTraceStep[];
-  showFullPaths?: boolean;
-  showResultDetails?: boolean;
-}): ToolUseDisplayResult {
+function normalizeToolUseDisplay(params: any) {
   const traceSteps = params.traceSteps ?? [];
   const showFullPaths = params.showFullPaths === true;
   const showResultDetails = params.showResultDetails === true;
   const sources = traceSteps.map(toTraceSource);
-  const steps = sources
-    .map((source) => formatToolStep(source, { showFullPaths, showResultDetails }))
-    .filter((step): step is ToolUseDisplayStep => !!step);
-
+  const allSteps = sources
+    .map((source: any) => formatToolStep(source, { showFullPaths, showResultDetails }))
+    .filter((step: any) => !!step);
+  const stepCount = allSteps.length;
+  const steps = allSteps.slice(-MAX_VISIBLE_TOOL_USE_STEPS);
+  const displayedStepCount = steps.length;
+  const omittedStepCount = Math.max(0, stepCount - displayedStepCount);
   return {
-    content: steps.map((step) => (step.detail ? `- ${step.title}: ${step.detail}` : `- ${step.title}`)).join('\n'),
-    stepCount: steps.length,
+    content: steps.map((step: any) => (step.detail ? `- ${step.title}: ${step.detail}` : `- ${step.title}`)).join('\n'),
+    stepCount,
+    displayedStepCount,
+    omittedStepCount,
     steps,
   };
 }
-
-export function buildToolUseTitleSuffix(params: { stepCount: number }): { zh: string; en: string } {
-  const { stepCount } = params;
+function buildToolUseTitleSuffix(params: any) {
+  const { stepCount, displayedStepCount = stepCount, omittedStepCount = 0 } = params;
+  if (omittedStepCount > 0) {
+    return {
+      zh: `最近 ${displayedStepCount} / 共 ${stepCount} 个步骤（省略 ${omittedStepCount} 个）`,
+      en: `Latest ${displayedStepCount} of ${stepCount} steps (${omittedStepCount} earlier hidden)`,
+    };
+  }
   return {
     zh: `查看 ${stepCount} 个步骤`,
     en: `Show ${stepCount} step${stepCount === 1 ? '' : 's'}`,
   };
 }
-
-function toTraceSource(step: ToolUseTraceStep): ToolStepSource {
+function toTraceSource(step: any) {
   return {
     toolName: step.toolName,
     params: step.params,
@@ -206,11 +175,7 @@ function toTraceSource(step: ToolUseTraceStep): ToolStepSource {
     status: step.status,
   };
 }
-
-function formatToolStep(
-  source: ToolStepSource,
-  options: { showFullPaths: boolean; showResultDetails: boolean },
-): ToolUseDisplayStep | undefined {
+function formatToolStep(source: any, options: any) {
   const descriptor = resolveToolDescriptor(source.toolName);
   const rawDetail =
     (descriptor ? extractDetailFromParams(source.params, descriptor) : undefined) ??
@@ -221,7 +186,6 @@ function formatToolStep(
   const status = resolveStepStatus(source);
   const errorBlock = source.error ? buildErrorBlock(source.error, descriptor) : undefined;
   const resultBlock = !errorBlock && options.showResultDetails ? buildResultBlock(source, descriptor) : undefined;
-
   return {
     title,
     detail,
@@ -231,8 +195,7 @@ function formatToolStep(
     errorBlock,
   };
 }
-
-function buildToolTitle(source: ToolStepSource, descriptor: ToolDescriptor | undefined, rawDetail?: string): string {
+function buildToolTitle(source: any, descriptor: any, rawDetail: any) {
   const baseTitle =
     descriptor?.title === 'Read' && rawDetail && isSkillPathValue(rawDetail)
       ? 'Skill Read'
@@ -240,56 +203,41 @@ function buildToolTitle(source: ToolStepSource, descriptor: ToolDescriptor | und
   const durationLabel = source.durationMs != null ? formatDurationLabel(source.durationMs) : undefined;
   return durationLabel ? `${baseTitle} (${durationLabel})` : baseTitle;
 }
-
-function resolveToolDescriptor(toolName?: string): ToolDescriptor | undefined {
-  const normalizedName = normalizeToolName(toolName);
-  return TOOL_DESCRIPTORS.find((descriptor) =>
+function resolveToolDescriptor(toolName: any) {
+  const normalizedName = (0, reasoning_utils_1.normalizeToolName)(toolName);
+  return TOOL_DESCRIPTORS.find((descriptor: any) =>
     descriptor.aliases.some(
-      (alias) =>
+      (alias: any) =>
         normalizedName === alias || normalizedName.startsWith(`${alias}_`) || normalizedName.startsWith(`${alias}-`),
     ),
   );
 }
-
-function extractDetailFromParams(
-  params: Record<string, unknown> | undefined,
-  descriptor: ToolDescriptor,
-): string | undefined {
+function extractDetailFromParams(params: any, descriptor: any) {
   if (!params) return undefined;
   if (descriptor.detailFromParams) return descriptor.detailFromParams(params);
-
   for (const key of descriptor.paramKeys ?? []) {
     const value = params[key];
     const text = extractScalarText(value);
     if (text) return text;
   }
-
   return undefined;
 }
-
-function extractDetailFromSummary(summaryText: string | undefined, descriptor: ToolDescriptor): string | undefined {
+function extractDetailFromSummary(summaryText: any, descriptor: any) {
   if (!summaryText) return undefined;
-
   const lines = summaryText
     .replace(/\r\n/g, '\n')
     .split('\n')
-    .map((line) => cleanupLine(stripMarkdown(line)))
-    .filter((line) => line && !isNoiseLine(line));
-
+    .map((line: any) => cleanupLine(stripMarkdown(line)))
+    .filter((line: any) => line && !isNoiseLine(line));
   for (const line of lines) {
     const signals = buildSummarySignals(line, descriptor.summaryPatterns ?? []);
     const detail = pickSummaryDetail(signals, descriptor.summaryPreference ?? DEFAULT_SUMMARY_PREFERENCE);
     if (detail) return detail;
   }
-
   return undefined;
 }
-
-function buildSummarySignals(line: string, patterns: RegExp[]): SummarySignals {
-  const matched = patterns
-    .map((pattern) => line.match(pattern)?.[1]?.trim())
-    .find((value): value is string => Boolean(value));
-
+function buildSummarySignals(line: any, patterns: any) {
+  const matched = patterns.map((pattern: any) => line.match(pattern)?.[1]?.trim()).find((value: any) => Boolean(value));
   return {
     line,
     matched,
@@ -298,38 +246,30 @@ function buildSummarySignals(line: string, patterns: RegExp[]): SummarySignals {
     url: extractFirstUrl(line),
   };
 }
-
-function pickSummaryDetail(signals: SummarySignals, preference: SummarySource[]): string | undefined {
+function pickSummaryDetail(signals: any, preference: any) {
   for (const key of preference) {
     const value = signals[key];
     if (value) return value;
   }
   return undefined;
 }
-
-function buildResultBlock(
-  source: ToolStepSource,
-  descriptor: ToolDescriptor | undefined,
-): ToolUseDisplayBlock | undefined {
+function buildResultBlock(source: any, descriptor: any) {
   if (source.result == null) return undefined;
   if (descriptor && ['Read', 'Edit', 'Fetch web page', 'Browser'].includes(descriptor.title)) {
     return undefined;
   }
   return buildDisplayBlock(sanitizeDisplayBlockValue(source.result, descriptor));
 }
-
-function buildErrorBlock(error: string, descriptor: ToolDescriptor | undefined): ToolUseDisplayBlock | undefined {
+function buildErrorBlock(error: any, descriptor: any) {
   return buildDisplayBlock(sanitizeDisplayBlockValue(error, descriptor), 'text');
 }
-
-function sanitizeDisplayBlockValue(value: unknown, descriptor: ToolDescriptor | undefined): unknown {
+function sanitizeDisplayBlockValue(value: any, descriptor: any) {
   if (descriptor?.sanitizer === 'command' && typeof value === 'string') {
-    return redactInlineSecrets(value);
+    return (0, reasoning_utils_1.redactInlineSecrets)(value);
   }
   return value;
 }
-
-function buildPatternDetail(params: Record<string, unknown>, options: { includeTarget: boolean }): string | undefined {
+function buildPatternDetail(params: any, options: any) {
   const pattern = extractScalarText(params.pattern);
   const target = extractScalarText(params.glob ?? params.path ?? params.file_path);
   if (pattern && target && options.includeTarget) {
@@ -337,27 +277,19 @@ function buildPatternDetail(params: Record<string, unknown>, options: { includeT
   }
   return pattern ?? target ?? undefined;
 }
-
-function extractScalarText(value: unknown): string | undefined {
+function extractScalarText(value: any) {
   if (typeof value === 'string') return value.trim() || undefined;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   return undefined;
 }
-
-function sanitizeToolDetail(
-  kind: SanitizerKind,
-  value: string,
-  options: { showFullPaths: boolean },
-): string | undefined {
+function sanitizeToolDetail(kind: any, value: any, options: any) {
   if (kind === 'command') {
     const cleaned = normalizeInlineDisplayText(value);
     if (!cleaned) return undefined;
     return sanitizeCommandLike(cleaned, options);
   }
-
   const cleaned = sanitizeGenericText(value);
   if (!cleaned) return undefined;
-
   switch (kind) {
     case 'skill':
       return (
@@ -377,48 +309,37 @@ function sanitizeToolDetail(
       return cleaned;
   }
 }
-
-function normalizeInlineDisplayText(value: string): string {
+function normalizeInlineDisplayText(value: any) {
   return value.replace(/\s+/g, ' ').trim();
 }
-
-function sanitizePathLike(value: string, options: { showFullPaths: boolean }): string {
+function sanitizePathLike(value: any, options: any) {
   const cleaned = sanitizeGenericText(value)
     .replace(/^(?:from|file|path)\s+/i, '')
     .trim();
   if (options.showFullPaths) return cleaned;
-
   const skillMatch = cleaned.match(/(?:^|\/)skills\/([^/]+)\//i);
   if (skillMatch?.[1]) {
     return skillMatch[1].replace(/[-_]+/g, ' ').trim() || cleaned;
   }
-
   const segments = cleaned.split(/[\\/]/).filter(Boolean);
   return segments.at(-1) ?? cleaned;
 }
-
-function sanitizeCommandLike(value: string, options: { showFullPaths: boolean }): string {
+function sanitizeCommandLike(value: any, options: any) {
   const cleaned = stripQuotes(value)
     .replace(/^(?:command|script|description)\s+/i, '')
     .replace(/^.*?\s+->\s+/i, '')
     .trim();
   if (!cleaned) return 'command';
-  const redacted = redactInlineSecrets(cleaned);
+  const redacted = (0, reasoning_utils_1.redactInlineSecrets)(cleaned);
   return options.showFullPaths ? redacted : redactCommandPaths(redacted);
 }
-
-function resolveStepStatus(source: ToolStepSource): ToolUseStepStatus {
+function resolveStepStatus(source: any) {
   if (source.error) return 'error';
   if (source.status) return source.status;
   return 'success';
 }
-
-function buildDisplayBlock(
-  value: unknown,
-  fallbackLanguage: 'json' | 'text' = 'json',
-): ToolUseDisplayBlock | undefined {
+function buildDisplayBlock(value: any, fallbackLanguage: any = 'json') {
   if (value == null) return undefined;
-
   if (typeof value === 'string') {
     const normalized = value.replace(/\r\n/g, '\n').trim();
     if (!normalized) return undefined;
@@ -431,27 +352,23 @@ function buildDisplayBlock(
     }
     return { language: fallbackLanguage === 'json' ? 'text' : fallbackLanguage, content: normalized };
   }
-
   if (typeof value === 'object') {
     const prettyJson = stringifyJson(value);
     if (prettyJson) {
       return { language: 'json', content: prettyJson };
     }
   }
-
   const normalized = String(value).trim();
   return normalized ? { language: 'text', content: normalized } : undefined;
 }
-
-function stringifyJson(value: unknown): string | undefined {
+function stringifyJson(value: any) {
   try {
     return JSON.stringify(value, null, 2);
   } catch {
     return undefined;
   }
 }
-
-function tryParseJson(value: string): unknown | undefined {
+function tryParseJson(value: any) {
   const trimmed = value.trim();
   if (!trimmed || !/^(?:\{|\[)/.test(trimmed)) {
     return undefined;
@@ -462,27 +379,23 @@ function tryParseJson(value: string): unknown | undefined {
     return undefined;
   }
 }
-
-function redactCommandPaths(command: string): string {
+function redactCommandPaths(command: any) {
   return command
     .split(/(\s+)/)
-    .map((segment) => {
+    .map((segment: any) => {
       if (!segment || /^\s+$/.test(segment)) return segment;
       return redactCommandToken(segment);
     })
     .join('');
 }
-
-function redactCommandToken(token: string): string {
+function redactCommandToken(token: any) {
   const match = token.match(/^([("'`]*)(.*?)([)"'`,;:]*)$/);
   if (!match) return token;
-
   const [, prefix, rawCore, suffix] = match;
   const core = redactPathAssignment(rawCore);
   return `${prefix}${core}${suffix}`;
 }
-
-function redactPathAssignment(value: string): string {
+function redactPathAssignment(value: any) {
   const equalsIndex = value.indexOf('=');
   if (equalsIndex > 0) {
     const left = value.slice(0, equalsIndex + 1);
@@ -491,14 +404,12 @@ function redactPathAssignment(value: string): string {
   }
   return redactStandalonePath(value);
 }
-
-function redactStandalonePath(value: string): string {
+function redactStandalonePath(value: any) {
   if (/^https?:\/\//i.test(value)) return sanitizeUrlForDisplay(value);
   if (!looksLikePathToken(value)) return value;
   return basenameFromPath(value);
 }
-
-function sanitizeUrlForDisplay(url: string): string {
+function sanitizeUrlForDisplay(url: any) {
   try {
     const parsed = new URL(url);
     parsed.username = '';
@@ -513,8 +424,7 @@ function sanitizeUrlForDisplay(url: string): string {
     return url;
   }
 }
-
-function looksLikePathToken(value: string): boolean {
+function looksLikePathToken(value: any) {
   return (
     value.startsWith('~/') ||
     value.startsWith('./') ||
@@ -523,33 +433,28 @@ function looksLikePathToken(value: string): boolean {
     value.includes('/')
   );
 }
-
-function basenameFromPath(value: string): string {
+function basenameFromPath(value: any) {
   const cleaned = value.replace(/\\/g, '/').replace(/\/+$/, '');
   const segments = cleaned.split('/').filter(Boolean);
   return segments.at(-1) ?? value;
 }
-
-function isSkillPathValue(value: string): boolean {
+function isSkillPathValue(value: any) {
   return /(?:^|\/)skills\/[^/]+\//i.test(value);
 }
-
-function sanitizeGenericText(value: string): string {
+function sanitizeGenericText(value: any) {
   return value
     .replace(/<[^>]+>/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
-
-function cleanupLine(line: string): string {
+function cleanupLine(line: any) {
   return line
     .replace(/^[-*•]\s*/, '')
     .replace(/^\d+[.)]\s*/, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
-
-function stripMarkdown(line: string): string {
+function stripMarkdown(line: any) {
   return line
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -557,36 +462,31 @@ function stripMarkdown(line: string): string {
     .replace(/^>\s*/, '')
     .trim();
 }
-
-function isNoiseLine(line: string): boolean {
+function isNoiseLine(line: any) {
   return /^(?:completed|complete|done|success|succeeded|running|started|finished|ok)$/i.test(line);
 }
-
-function humanizeToolName(name: string): string {
+function humanizeToolName(name: any) {
   const cleaned = name.replace(/[-_]+/g, ' ').trim();
   if (!cleaned) return 'Tool';
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
-
-function formatDurationLabel(durationMs: number): string {
+function formatDurationLabel(durationMs: any) {
   return durationMs < 1000 ? `${durationMs} ms` : `${(durationMs / 1000).toFixed(1)} s`;
 }
-
-function stripQuotes(value: string): string {
+function stripQuotes(value: any) {
   return value.replace(/^[`'"]+|[`'"]+$/g, '').trim();
 }
-
-function extractFirstCodeSpan(value: string): string | undefined {
+function extractFirstCodeSpan(value: any) {
   const match = value.match(/`([^`]+)`/);
   return match?.[1]?.trim() || undefined;
 }
-
-function extractFirstQuotedText(value: string): string | undefined {
+function extractFirstQuotedText(value: any) {
   const match = value.match(/["']([^"']+)["']/);
   return match?.[1]?.trim() || undefined;
 }
-
-function extractFirstUrl(value: string): string | undefined {
+function extractFirstUrl(value: any) {
   const match = value.match(/\bhttps?:\/\/[^\s"'`]+/i);
   return match?.[0]?.trim() || undefined;
 }
+
+export { normalizeToolUseDisplay, buildToolUseTitleSuffix, EMPTY_TOOL_USE_PLACEHOLDER, MAX_VISIBLE_TOOL_USE_STEPS };

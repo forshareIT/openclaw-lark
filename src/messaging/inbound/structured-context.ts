@@ -1,4 +1,3 @@
-// @ts-nocheck -- faithful source port of the validated r5 bounded-context implementation.
 import { createHash } from 'node:crypto';
 import { getMessageFeishu } from '../outbound/fetch';
 import { registerForwardContext } from '../shared/forward-context-store';
@@ -70,18 +69,18 @@ const MAX_STRUCTURED_URL_CHARS = 512;
 const MAX_LINKS_PER_ITEM = 8;
 const MAX_RESOURCES_PER_ITEM = 8;
 const MAX_LINK_SCAN_CHARS = 200000;
-function legacyQuotedBody(messageId, quotedMsg) {
+function legacyQuotedBody(messageId: any, quotedMsg: any) {
   const prefix = `[message_id=${messageId}]`;
   return quotedMsg.senderName
     ? `${prefix} ${quotedMsg.senderName}: ${quotedMsg.content}`
     : `${prefix} ${quotedMsg.content}`;
 }
-function allocatePreviewBudgets(entries, maxChars, perMessageMaxChars) {
+function allocatePreviewBudgets(entries: any, maxChars: any, perMessageMaxChars: any) {
   if (entries.length === 0) return [];
-  const caps = entries.map((entry) => Math.min(String(entry.content ?? '').length, perMessageMaxChars));
+  const caps = entries.map((entry: any) => Math.min(String(entry.content ?? '').length, perMessageMaxChars));
   const evenShare = Math.floor(maxChars / entries.length);
-  const budgets = caps.map((cap) => Math.min(cap, evenShare));
-  let remaining = Math.max(0, maxChars - budgets.reduce((sum, value) => sum + value, 0));
+  const budgets = caps.map((cap: any) => Math.min(cap, evenShare));
+  let remaining = Math.max(0, maxChars - budgets.reduce((sum: any, value: any) => sum + value, 0));
   while (remaining > 0) {
     let progressed = false;
     for (let i = 0; i < budgets.length && remaining > 0; i += 1) {
@@ -95,7 +94,7 @@ function allocatePreviewBudgets(entries, maxChars, perMessageMaxChars) {
   }
   return budgets;
 }
-function previewText(content, budget) {
+function previewText(content: any, budget: any) {
   const value = String(content ?? '');
   if (value.length <= budget) return { value, truncated: false };
   if (budget <= 0) return { value: '', truncated: true };
@@ -111,12 +110,12 @@ function previewText(content, budget) {
     truncated: true,
   };
 }
-function boundedString(value, maxChars = MAX_STRUCTURED_ID_CHARS) {
+function boundedString(value: any, maxChars: any = MAX_STRUCTURED_ID_CHARS) {
   if (value == null) return undefined;
   const text = String(value);
   return text.length <= maxChars ? text : text.slice(0, maxChars);
 }
-function classifyLink(url) {
+function classifyLink(url: any) {
   const lower = url.toLowerCase();
   if (/\/(?:docx?|docs?)\//.test(lower)) return 'doc';
   if (/\/(?:sheets?|spreadsheet)\//.test(lower)) return 'sheet';
@@ -125,12 +124,12 @@ function classifyLink(url) {
   if (/\.(?:mp4|mov|webm)(?:[?#]|$)/.test(lower)) return 'video';
   return 'url';
 }
-function extractLinks(content) {
+function extractLinks(content: any) {
   const fullValue = String(content ?? '');
   const value = fullValue.slice(0, MAX_LINK_SCAN_CHARS);
-  const links = [];
+  const links: any = [];
   const seen = new Set();
-  const append = (raw) => {
+  const append = (raw: any) => {
     const url = raw.replace(/[),.;!?]+$/g, '');
     if (!url || seen.has(url) || links.length >= MAX_LINKS_PER_ITEM) return;
     seen.add(url);
@@ -140,9 +139,9 @@ function extractLinks(content) {
   for (const match of value.matchAll(/https?:\/\/[^\s<>"']+/g)) append(match[0]);
   return links;
 }
-function mapResources(entry) {
+function mapResources(entry: any) {
   const resources = Array.isArray(entry.resources) ? entry.resources : [];
-  return resources.slice(0, MAX_RESOURCES_PER_ITEM).map((resource, resourceIndex) => ({
+  return resources.slice(0, MAX_RESOURCES_PER_ITEM).map((resource: any, resourceIndex: any) => ({
     type: boundedString(resource.type, 32),
     file_name: boundedString(resource.fileName, MAX_STRUCTURED_NAME_CHARS),
     duration_ms: resource.duration,
@@ -153,12 +152,12 @@ function mapResources(entry) {
     fetch_action: 'download_resource',
   }));
 }
-function contentSha256(content) {
+function contentSha256(content: any) {
   return createHash('sha256')
     .update(String(content ?? ''))
     .digest('hex');
 }
-function forwardManifestSha256(entries) {
+function forwardManifestSha256(entries: any) {
   const hash = createHash('sha256');
   for (const entry of entries) {
     hash.update(String(entry.index ?? ''));
@@ -183,10 +182,10 @@ function forwardManifestSha256(entries) {
   }
   return hash.digest('hex');
 }
-function serializedChars(value) {
+function serializedChars(value: any) {
   return JSON.stringify(value).length;
 }
-function buildForwardContext(params) {
+function buildForwardContext(params: any) {
   const { quotedMsg, replyToId, accountId, chatId, topicId } = params;
   const config = params.config ?? FALLBACK_REPLY_CONTEXT_CONFIG;
   const includeReplyToId = params.includeReplyToId !== false;
@@ -203,7 +202,7 @@ function buildForwardContext(params) {
   const effectivePerMessageMax = Math.min(2000, previewMaxChars, config.perMessageMaxChars);
   const budgets = allocatePreviewBudgets(includedEntries, previewMaxChars, effectivePerMessageMax);
   let bodyWasTruncated = false;
-  const previewEntries = includedEntries.map((entry, index) => {
+  const previewEntries = includedEntries.map((entry: any, index: any) => {
     const fullContent = String(entry.content ?? '');
     const preview = previewText(fullContent, budgets[index]);
     bodyWasTruncated ||= preview.truncated;
@@ -223,9 +222,9 @@ function buildForwardContext(params) {
   const sourceComplete = quotedMsg.forwardSourceComplete !== false;
   const omittedKnownItems = Math.max(0, entries.length - includedEntries.length);
   let inlineTruncated = bodyWasTruncated || omittedKnownItems > 0 || !sourceComplete;
-  const hasResources = entries.some((entry) => Array.isArray(entry.resources) && entry.resources.length > 0);
-  let registration;
-  let contextRef;
+  const hasResources = entries.some((entry: any) => Array.isArray(entry.resources) && entry.resources.length > 0);
+  let registration: any;
+  let contextRef: string | undefined;
   const rootMessageId = boundedString(replyToId);
   const makeSummary = () =>
     [
@@ -237,7 +236,7 @@ function buildForwardContext(params) {
       .filter(Boolean)
       .join('; ');
   let summary = makeSummary();
-  const chatMessages = [
+  const chatMessages: any = [
     {
       message_id: rootMessageId,
       sender: boundedString(quotedMsg.senderName ?? quotedMsg.senderId ?? 'forward bundle', MAX_STRUCTURED_NAME_CHARS),
@@ -245,7 +244,7 @@ function buildForwardContext(params) {
       ...(includeReplyToId ? { is_reply_target: true } : {}),
       body: summary,
     },
-    ...previewEntries.map((entry) => ({
+    ...previewEntries.map((entry: any) => ({
       message_id: boundedString(entry.source.messageId),
       reply_to_id: boundedString(entry.source.parentMessageId),
       sender: boundedString(entry.source.senderName ?? entry.source.senderId ?? 'unknown', MAX_STRUCTURED_NAME_CHARS),
@@ -253,12 +252,12 @@ function buildForwardContext(params) {
       body: entry.body,
       media_type:
         entry.resources.length > 0
-          ? [...new Set(entry.resources.map((resource) => resource.type))].join(',')
+          ? [...new Set(entry.resources.map((resource: any) => resource.type))].join(',')
           : undefined,
       media_ref: contextRef && entry.resources.length > 0 ? `${contextRef}#entry=${entry.source.index}` : undefined,
     })),
   ];
-  const manifestItems = previewEntries.map((entry) => ({
+  const manifestItems = previewEntries.map((entry: any) => ({
     index: entry.source.index,
     message_id: boundedString(entry.source.messageId),
     parent_message_id: boundedString(entry.source.parentMessageId),
@@ -405,7 +404,7 @@ function buildForwardContext(params) {
   };
 }
 /** Build structured context for a merge_forward received as the current message. */
-export function resolvePrimaryForwardContext(params) {
+export function resolvePrimaryForwardContext(params: any) {
   const { ctx, account } = params;
   const config = params.replyContextConfig ?? FALLBACK_REPLY_CONTEXT_CONFIG;
   const hasForwardEvidence =
@@ -433,11 +432,11 @@ export function resolvePrimaryForwardContext(params) {
   });
 }
 /** Fetch a quoted message and preserve merged-forward structure when present. */
-export async function resolveQuotedContext(params) {
+export async function resolveQuotedContext(params: any) {
   const { ctx, accountScopedCfg, account, log } = params;
   if (!ctx.parentId) return undefined;
   try {
-    const quotedMsg = await (0, fetch_1.getMessageFeishu)({
+    const quotedMsg = await getMessageFeishu({
       cfg: accountScopedCfg,
       messageId: ctx.parentId,
       accountId: account.accountId,
@@ -446,7 +445,7 @@ export async function resolveQuotedContext(params) {
     if (!quotedMsg) return undefined;
     log(`feishu[${account.accountId}]: fetched quoted message: ${quotedMsg.content?.slice(0, 100)}`);
     const config = params.replyContextConfig ?? FALLBACK_REPLY_CONTEXT_CONFIG;
-    const base = {
+    const base: any = {
       body: legacyQuotedBody(ctx.parentId, quotedMsg),
       replyToId: ctx.parentId,
       extraInboundFields: { ReplyToId: ctx.parentId },
@@ -503,12 +502,12 @@ export async function resolveQuotedContext(params) {
       sourceKind: 'message',
       forceRetrieval: params.forceRetrieval,
     });
-  } catch (err) {
+  } catch (err: any) {
     log(`feishu[${account.accountId}]: failed to fetch quoted message: ${String(err)}`);
     return undefined;
   }
 }
 /** Backward-compatible text-only wrapper. */
-export async function resolveQuotedContent(params) {
+export async function resolveQuotedContent(params: any) {
   return (await resolveQuotedContext(params))?.body;
 }

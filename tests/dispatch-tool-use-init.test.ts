@@ -213,8 +213,7 @@ describe('dispatchToAgent tool_use trace initialization', () => {
       historyLimit: 0,
     });
 
-    expect(startToolUseTraceRunMock).toHaveBeenCalledTimes(1);
-    expect(startToolUseTraceRunMock).toHaveBeenCalledWith('session-1');
+    expect(startToolUseTraceRunMock).not.toHaveBeenCalled();
     expect(clearToolUseTraceRunMock).not.toHaveBeenCalled();
   });
 
@@ -236,8 +235,7 @@ describe('dispatchToAgent tool_use trace initialization', () => {
     });
 
     expect(startToolUseTraceRunMock).not.toHaveBeenCalled();
-    expect(clearToolUseTraceRunMock).toHaveBeenCalledTimes(1);
-    expect(clearToolUseTraceRunMock).toHaveBeenCalledWith('session-1');
+    expect(clearToolUseTraceRunMock).not.toHaveBeenCalled();
   });
 
   it('forwards extra inbound fields into the finalized payload', async () => {

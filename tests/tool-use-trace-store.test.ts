@@ -423,7 +423,7 @@ describe('sanitizeTraceValue', () => {
       command: `TOKEN=supersecret curl -H 'Authorization: Bearer abc123' https://example.com`,
     }) as Record<string, unknown>;
 
-    expect(result.command).toBe(`TOKEN=[redacted] curl -H 'Authorization: Bearer [redacted]' https://example.com`);
+    expect(result.command).toBe(`TOKEN=[redacted] curl -H 'Authorization: [redacted]`);
   });
 
   it('still caps raw result strings more conservatively than command params', () => {

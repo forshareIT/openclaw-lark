@@ -100,11 +100,11 @@ async function monitorSingleAccount(params: {
       'im.message.receive_v1': (data) => handleMessageEvent(ctx, data),
       'im.message.recalled_v1': (data) => handleMessageRecalledEvent(ctx, data),
       'im.message.message_read_v1': async () => {},
-      'im.message.reaction.created_v1': (data) => handleReactionEvent(ctx, data),
+      'im.message.reaction.created_v1': (data) => handleReactionEvent(ctx, data, 'created'),
       // These events are expected in normal usage but do not affect the
       // plugin's current behavior. Register no-op handlers to avoid SDK
       // warnings about missing handlers.
-      'im.message.reaction.deleted_v1': async () => {},
+      'im.message.reaction.deleted_v1': (data) => handleReactionEvent(ctx, data, 'deleted'),
       'im.chat.access_event.bot_p2p_chat_entered_v1': async () => {},
       'im.chat.member.bot.added_v1': (data) => handleBotMembershipEvent(ctx, data, 'added'),
       'im.chat.member.bot.deleted_v1': (data) => handleBotMembershipEvent(ctx, data, 'removed'),
