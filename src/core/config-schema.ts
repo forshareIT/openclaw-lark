@@ -132,6 +132,7 @@ const DedupSchema = z
   .optional();
 
 const AllowBotsSchema = z.union([z.boolean(), z.literal('mentions')]).optional();
+const GroupReplyStyleSchema = z.enum(['direct-parity', 'concise']).optional();
 
 const ReactionNotificationModeSchema = z.enum(['off', 'own', 'all']).optional();
 
@@ -216,6 +217,7 @@ export const FeishuGroupSchema = z.object({
   enabled: z.boolean().optional(),
   allowFrom: AllowFromSchema,
   systemPrompt: z.string().optional(),
+  groupReplyStyle: GroupReplyStyleSchema,
   allowBots: AllowBotsSchema,
   allowBotFrom: AllowFromSchema,
   allowBotMessageTypes: z.array(z.string()).optional(),
@@ -285,6 +287,7 @@ export const FeishuAccountConfigSchema = z.object({
   threadSession: z.boolean().optional(),
   topicReply: z.boolean().optional(),
   replyContext: FeishuReplyContextSchema,
+  groupReplyStyle: GroupReplyStyleSchema,
   allowBots: AllowBotsSchema,
   allowBotFrom: AllowFromSchema,
   allowBotMessageTypes: z.array(z.string()).optional(),

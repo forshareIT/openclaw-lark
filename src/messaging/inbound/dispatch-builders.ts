@@ -237,15 +237,35 @@ const FEISHU_BOT_AT_BOT_GUIDANCE =
  * works, and when to stop; then appends any operator-configured group
  * systemPrompt. Returns `undefined` only when there is nothing to inject.
  */
+const FEISHU_GROUP_DIRECT_PARITY_GUIDANCE =
+  'Feishu group & topic reply quality: when you are directly @-mentioned, ' +
+  'replying inside a topic thread, or handling an allowlisted bot trigger, ' +
+  'deliver the same completeness, analytical rigor, structured layout ' +
+  '(headings, lists, and Markdown tables when helpful), and concrete evidence ' +
+  'as in a direct message. Do not artificially shorten or omit details just ' +
+  'because this is a group chat.';
+
+export interface FeishuGroupSystemPromptOptions {
+  groupReplyStyle?: 'direct-parity' | 'concise';
+  isThread?: boolean;
+  senderIsAllowlistedBot?: boolean;
+}
+
 export function buildFeishuGroupSystemPrompt(
   configured: string | undefined,
   botOpenId?: string,
+  options?: FeishuGroupSystemPromptOptions,
 ): string | undefined {
   const parts: string[] = [];
   if (botOpenId) {
     parts.push(`Your own Feishu open_id is "${botOpenId}"; any @-mention of this open_id refers to you.`);
   }
-  parts.push(FEISHU_BOT_AT_BOT_GUIDANCE);
+  if (options?.groupReplyStyle !== 'concise') {
+    parts.push(FEISHU_GROUP_DIRECT_PARITY_GUIDANCE);
+  }
+  if (!options?.senderIsAllowlistedBot) {
+    parts.push(FEISHU_BOT_AT_BOT_GUIDANCE);
+  }
   const trimmedConfigured = configured?.trim();
   if (trimmedConfigured) {
     parts.push(trimmedConfigured);

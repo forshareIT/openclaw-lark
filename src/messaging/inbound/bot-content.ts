@@ -60,8 +60,10 @@ export function resolveBotPeerForMention(params: {
 }): BotPeerTarget | undefined {
   if (!params.isGroup) return undefined;
 
-  // 1. Bot sender → keep the ping-pong going by @-ing them back.
-  if (params.senderIsBot && params.senderId) {
+  // 1. Bot sender → keep the ping-pong going by @-ing them back, but ONLY
+  //    when senderId is a valid Feishu open_id (ou_*). One-way alarm/app bots
+  //    identified by app_id (cli_*) cannot be @-mentioned via user_id="cli_*".
+  if (params.senderIsBot && params.senderId && /^ou_/.test(params.senderId)) {
     return { peerOpenId: params.senderId, peerName: params.senderName ?? params.senderId };
   }
 

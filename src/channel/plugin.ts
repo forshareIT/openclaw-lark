@@ -225,6 +225,7 @@ export const feishuPlugin: ChannelPlugin<LarkAccount> = {
   // -------------------------------------------------------------------------
 
   messaging: {
+    defaultMarkdownTableMode: 'off',
     normalizeTarget: (raw) => normalizeFeishuTarget(raw) ?? undefined,
     targetResolver: {
       looksLikeId: looksLikeFeishuId,

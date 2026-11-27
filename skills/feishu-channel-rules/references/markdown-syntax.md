@@ -136,3 +136,15 @@
 ```
 <number_tag background_color='grey' font_color='white' url='https://open.feishu.cn' pc_url='https://open.feishu.cn' android_url='https://open.feishu.cn' ios_url='https://open.feishu.cn'>1</number_tag>
 ```
+
+## 17. Markdown 表格（CardKit v2 原生支持）
+
+```markdown
+| 字段 | 说明 | 状态 |
+| --- | --- | --- |
+| account_id | 账号标识 | 正常 |
+| cost | 账单金额 | 需核验 |
+```
+
+- 飞书新版 CardKit v2 卡片原生支持标准 GFM 表格；渠道出站渲染器会自动规范单元格空格与表格前后间距。
+- 适合用于多维对账、配置对比、排查结论汇总等结构化场景。

@@ -138,3 +138,50 @@ describe('OpenClaw 2026.11 compatibility layer', () => {
     }
   });
 });
+
+describe('Q4 prompt, Markdown table & bot-to-bot optimizations', () => {
+  it('declares messaging.defaultMarkdownTableMode = off so OpenClaw 2026.11 allows Markdown tables', async () => {
+    const { feishuPlugin } = await import('../src/channel/plugin');
+    expect(feishuPlugin.messaging?.defaultMarkdownTableMode).toBe('off');
+  });
+
+  it('injects direct-parity group guidance by default and respects concise opt-out', async () => {
+    const { buildFeishuGroupSystemPrompt } = await import('../src/messaging/inbound/dispatch-builders');
+    const defPrompt = buildFeishuGroupSystemPrompt(undefined, 'ou_bot_self');
+    expect(defPrompt).toContain('Markdown tables');
+    expect(defPrompt).toContain('direct message');
+    expect(defPrompt).toContain('bot-to-bot loops');
+
+    const concisePrompt = buildFeishuGroupSystemPrompt(undefined, 'ou_bot_self', { groupReplyStyle: 'concise' });
+    expect(concisePrompt).not.toContain('Feishu group & topic reply quality');
+
+    const alarmPrompt = buildFeishuGroupSystemPrompt('强制回复', 'ou_bot_self', { senderIsAllowlistedBot: true });
+    expect(alarmPrompt).toContain('强制回复');
+    expect(alarmPrompt).not.toContain('do not reply');
+  });
+
+  it('only auto-mentions peer bots with valid ou_ open_id and skips cli_ app IDs', async () => {
+    const { resolveBotPeerForMention } = await import('../src/messaging/inbound/bot-content');
+    expect(
+      resolveBotPeerForMention({
+        isGroup: true,
+        senderIsBot: true,
+        senderId: 'ou_peer_bot_123',
+        senderName: 'PeerBot',
+        mentions: [],
+        botOpenId: 'ou_self',
+      }),
+    ).toEqual({ peerOpenId: 'ou_peer_bot_123', peerName: 'PeerBot' });
+
+    expect(
+      resolveBotPeerForMention({
+        isGroup: true,
+        senderIsBot: true,
+        senderId: 'cli_9a31b280a1f3d101',
+        senderName: 'Error-Detector',
+        mentions: [],
+        botOpenId: 'ou_self',
+      }),
+    ).toBeUndefined();
+  });
+});

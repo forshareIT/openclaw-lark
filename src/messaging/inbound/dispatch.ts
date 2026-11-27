@@ -517,8 +517,28 @@ export async function dispatchToAgent(params: {
   // In group chats, always inject bot-at-bot guidance (self open_id + @
   // delivery rules + loop hygiene), merged with any operator-configured
   // group prompt. Complements the deterministic ensureMention safety net.
+  const effectiveGroupReplyStyle =
+    params.groupConfig?.groupReplyStyle ??
+    params.defaultGroupConfig?.groupReplyStyle ??
+    dc.account.config?.groupReplyStyle ??
+    'direct-parity';
+  const allowBotFrom = [
+    ...(params.groupConfig?.allowBotFrom ?? []),
+    ...(params.defaultGroupConfig?.allowBotFrom ?? []),
+    ...(dc.account.config?.allowBotFrom ?? []),
+  ].map((entry) => String(entry));
+  const senderIsAllowlistedBot = Boolean(
+    params.ctx.senderIsBot &&
+      allowBotFrom.length > 0 &&
+      (allowBotFrom.includes(params.ctx.senderId) ||
+        (params.ctx.senderAppId && allowBotFrom.includes(params.ctx.senderAppId))),
+  );
   const groupSystemPrompt = dc.isGroup
-    ? buildFeishuGroupSystemPrompt(configuredGroupPrompt, params.botOpenId)
+    ? buildFeishuGroupSystemPrompt(configuredGroupPrompt, params.botOpenId, {
+        groupReplyStyle: effectiveGroupReplyStyle,
+        isThread: dc.isThread,
+        senderIsAllowlistedBot,
+      })
     : undefined;
   const originatingTo =
     isBareNewOrReset && dc.isThread

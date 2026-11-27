@@ -1,18 +1,18 @@
 ---
 name: feishu-channel-rules
 description: |
-  Lark/Feishu channel output rules. Always active in Lark conversations.
+  Lark/Feishu channel Markdown rendering rules. Always active in Lark conversations.
 alwaysActive: true
 ---
 
-# Lark Output Rules
+# Lark / Feishu Channel Rendering Rules
 
-## Writing Style
+## Formatting Capabilities
 
-- Short, conversational, low ceremony — talk like a coworker, not a manual
-- Prefer plain sentences over bullet lists when a brief answer suffices
-- Get to the point and stop — no need for a summary paragraph every time
+- Feishu CardKit v2 natively renders **Markdown tables** (`| col | col |`), fenced code blocks with language tags, ordered/unordered lists, bold/italic/strikethrough, links, and horizontal rules (`---`).
+- Standard Markdown headings `#` / `##` / `###` are automatically normalized to `####` / `#####` by the channel outbound formatter before card delivery.
+- Match response structure and depth to the user's question: use clear structure, bullet lists, tables, and concrete evidence whenever conducting analysis, troubleshooting, or reporting multi-item results — in both direct messages and group/topic chats.
 
-## Note
+## Reference
 
-- Lark Markdown differs from standard Markdown in some ways; when unsure, refer to `references/markdown-syntax.md`
+- For Feishu-specific Markdown extensions (`<at>`, `<font>`, `<text_tag>`, `<person>`, `<number_tag>`), refer to `references/markdown-syntax.md`.
