@@ -1,0 +1,140 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+  detectOpenClawRuntimeNotice,
+  loadRuntimeConfig,
+  resolveSenderCommandAuthorization,
+} from '../src/core/sdk-compat';
+import { createFeedbackStore, resolveFeedbackConfig } from '../src/feedback/store';
+import { createFeedbackPortalHandler } from '../src/feedback/portal.js';
+import { resolveFeedbackAssetRoot } from '../src/feedback/portal-assets';
+
+describe('OpenClaw 2026.11 compatibility layer', () => {
+  it('resolves runtime config via current() on 2026.11 and falls back to loadConfig()', () => {
+    const cfgCurrent = { channels: { feishu: { enabled: true } } };
+    expect(loadRuntimeConfig({ config: { current: () => cfgCurrent } } as any)).toBe(cfgCurrent);
+    const cfgLegacy = { channels: { feishu: { enabled: false } } };
+    expect(loadRuntimeConfig({ config: { loadConfig: () => cfgLegacy } } as any)).toBe(cfgLegacy);
+  });
+
+  it('detects host runtime notices both via explicit channelData and unmodified 2026.11 text', () => {
+    expect(
+      detectOpenClawRuntimeNotice({
+        text: 'anything',
+        channelData: { openclawRuntimeNotice: { kind: 'session_started', sessionId: 'abc-123' } },
+      }),
+    ).toEqual({ kind: 'session_started', sessionId: 'abc-123' });
+
+    expect(
+      detectOpenClawRuntimeNotice({
+        text: '🧭 New session: 12345678-1234-1234-1234-123456789abc',
+      }),
+    ).toEqual({ kind: 'session_started', sessionId: '12345678-1234-1234-1234-123456789abc' });
+
+    expect(
+      detectOpenClawRuntimeNotice({
+        text: '🧹 Auto-compaction complete (saved 12k tokens).',
+      }),
+    ).toEqual({ kind: 'auto_compaction' });
+
+    // Multi-line or ordinary business prose must never be stripped
+    expect(
+      detectOpenClawRuntimeNotice({
+        text: '🧭 New session: 12345678-1234-1234-1234-123456789abc\nHere is the actual answer.',
+      }),
+    ).toBeNull();
+    expect(detectOpenClawRuntimeNotice({ text: 'Normal reply text' })).toBeNull();
+  });
+
+  it('authorizes commands identically via resolveSenderCommandAuthorization', async () => {
+    const allowed = await resolveSenderCommandAuthorization({
+      rawBody: '/status',
+      cfg: {} as any,
+      isGroup: false,
+      dmPolicy: 'allowlist',
+      configuredAllowFrom: ['ou_alice'],
+      senderId: 'ou_alice',
+      isSenderAllowed: (id, list) => list.includes(id),
+      readAllowFromStore: async () => [],
+      shouldComputeCommandAuthorized: () => true,
+    });
+    expect(allowed.commandAuthorized).toBe(true);
+
+    const denied = await resolveSenderCommandAuthorization({
+      rawBody: '/status',
+      cfg: {} as any,
+      isGroup: false,
+      dmPolicy: 'allowlist',
+      configuredAllowFrom: ['ou_alice'],
+      senderId: 'ou_bob',
+      isSenderAllowed: (id, list) => list.includes(id),
+      readAllowFromStore: async () => [],
+      shouldComputeCommandAuthorized: () => true,
+    });
+    expect(denied.commandAuthorized).toBe(false);
+  });
+
+  it('initializes feedback-v1 FeedbackStore + Portal handler with ESM asset resolution', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lark-compat-test-'));
+    try {
+      const dbPath = path.join(tmp, 'feedback.sqlite');
+      const cfg = {
+        channels: {
+          feishu: {
+            feedback: {
+              enabled: true,
+              databasePath: dbPath,
+              portal: { enabled: true, publicUrl: 'https://example.internal/plugins/openclaw-lark/feedback-portal' },
+            },
+          },
+        },
+      };
+      const resolved = resolveFeedbackConfig(cfg as any, undefined);
+      expect(resolved.enabled).toBe(true);
+      expect(resolved.portal?.enabled).toBe(true);
+      expect(resolved.storage.cleanupEnabled).toBe(false);
+
+      const store = createFeedbackStore({ databasePath: dbPath, cleanupEnabled: false });
+      try {
+        const assetRoot = resolveFeedbackAssetRoot();
+        expect(fs.existsSync(path.join(assetRoot, 'portal.html'))).toBe(true);
+        const handler = createFeedbackPortalHandler({
+          cfg,
+          store,
+          publicUrl: 'https://example.internal/plugins/openclaw-lark/feedback-portal',
+          resolveStore: () => store,
+          refresh: undefined,
+          logger: undefined,
+          assetRoot,
+        });
+        const headers: Record<string, string> = {};
+        let status = 0;
+        let body: any = Buffer.alloc(0);
+        const res = {
+          setHeader: (k: string, v: string) => { headers[k] = v; },
+          writeHead: (code: number, h?: Record<string, string>) => {
+            status = code;
+            if (h) Object.assign(headers, h);
+          },
+          end: (chunk?: any) => {
+            if (chunk) body = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+          },
+        };
+        const handled = await handler(
+          { method: 'GET', url: '/plugins/openclaw-lark/feedback-portal/', headers: {} },
+          res,
+        );
+        expect(handled).toBe(true);
+        expect(status).toBe(200);
+        expect(body.toString('utf8')).toContain('<!doctype html>');
+        handler.close();
+      } finally {
+        store.close();
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

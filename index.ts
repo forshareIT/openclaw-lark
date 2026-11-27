@@ -8,8 +8,8 @@
  * doc, wiki, drive, perm, bitable, task, calendar.
  */
 
-import type { OpenClawPluginApi } from 'openclaw/plugin-sdk';
-import { emptyPluginConfigSchema } from 'openclaw/plugin-sdk';
+import type { OpenClawPluginApi } from './src/core/sdk-compat';
+import { emptyPluginConfigSchema } from './src/core/sdk-compat';
 import { feishuPlugin } from './src/channel/plugin';
 import { LarkClient } from './src/core/lark-client';
 import { registerOapiTools } from './src/tools/oapi/index';
@@ -28,11 +28,14 @@ import { registerCommands } from './src/commands/index';
 import { larkLogger } from './src/core/lark-logger';
 import { emitSecurityWarnings } from './src/core/security-check';
 import {
+  resolveActiveController,
   routeAgentEndToActiveController,
   routeAgentEventToActiveController,
+  routeLlmMetricsToActiveController,
   routeToolHookToActiveController,
 } from './src/card/streaming-card-controller';
 import { registerFeedbackDashboard } from './src/feedback/dashboard';
+import { registerFeedbackPortal } from './src/feedback/portal.js';
 import { closeFeedbackStores, recordSkillUsedEvent } from './src/feedback/store';
 import { sanitizeParamsForLog } from './src/card/reasoning-utils';
 
@@ -169,6 +172,7 @@ const plugin = {
     api.registerChannel({ plugin: feishuPlugin });
 
     registerFeedbackDashboard(api);
+    registerFeedbackPortal(api);
     const feedbackRetryTimers = new Set<NodeJS.Timeout>();
     const persistSkillEvent = (event: Record<string, unknown>, attempt = 0): void => {
       const result = recordSkillUsedEvent(event, { logger: api.logger });
@@ -208,10 +212,32 @@ const plugin = {
     (api as any).agent.events.registerAgentEventSubscription({
       id: 'feishu-streaming-card-events',
       description: 'Route publishable commentary and exact tool lifecycle events to the active Feishu card',
-      streams: ['item', 'tool'],
+      streams: ['item', 'tool', 'plan', 'lifecycle', 'codex_app_server.usage'],
       handle: (event: unknown) => {
         routeAgentEventToActiveController(event);
       },
+    });
+    // Cache only run-bound scalar metadata, never prompts or assistant bodies.
+    (api as any).on('llm_input', (event: any, ctx: any) => {
+      routeLlmMetricsToActiveController('input', event, ctx);
+    });
+    (api as any).on('llm_output', (event: any, ctx: any) => {
+      routeLlmMetricsToActiveController('output', event, ctx);
+    });
+    (api as any).on('before_agent_finalize', async (event: any, ctx: any) => {
+      if (event?.runId && ctx?.runId && event.runId !== ctx.runId) {
+        return { action: 'continue' };
+      }
+      const controller = resolveActiveController({
+        runId: event?.runId ?? ctx?.runId,
+        sessionKey: ctx?.sessionKey ?? event?.sessionKey,
+        agentId: ctx?.agentId,
+        channelId: ctx?.channelId,
+        trigger: ctx?.trigger,
+        silentExpected: ctx?.silentExpected,
+      });
+      if (!controller) return { action: 'continue' };
+      return controller.beforeFinalize(event, ctx);
     });
     (api as any).on('agent_end', async (event: any, ctx: any) => {
       if (event.success) return;
@@ -219,6 +245,8 @@ const plugin = {
         runId: event.runId ?? ctx?.runId,
         sessionKey: ctx?.sessionKey,
         error: event.error,
+        trigger: ctx?.trigger,
+        silentExpected: ctx?.silentExpected,
       });
     });
 

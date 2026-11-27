@@ -8,7 +8,7 @@
  * operations (pairing request creation, message sending).
  */
 
-import type { ClawdbotConfig } from 'openclaw/plugin-sdk';
+import type { ClawdbotConfig } from '../../core/sdk-compat';
 import { LarkClient } from '../../core/lark-client';
 import { sendMessageFeishu } from '../outbound/send';
 

@@ -62,16 +62,25 @@ async function dispatchPermissionNotification(dc: any, permissionError: any, rep
       showFullPaths: false,
     },
   });
-  dc.log(`feishu[${dc.account.accountId}]: dispatching permission error notification to agent`);
-  await dc.core.channel.reply.dispatchReplyFromConfig({
-    ctx: permCtx,
-    cfg: dc.accountScopedCfg,
+  await dc.core.channel.reply.withReplyDispatcher({
     dispatcher: permDispatcher,
-    replyOptions: permReplyOptions,
+    run: async () => {
+      try {
+        dc.log(`feishu[${dc.account.accountId}]: dispatching permission error notification to agent`);
+        await dc.core.channel.reply.dispatchReplyFromConfig({
+          ctx: permCtx,
+          cfg: dc.accountScopedCfg,
+          dispatcher: permDispatcher,
+          replyOptions: permReplyOptions,
+        });
+        await permDispatcher.waitForIdle();
+        markPermComplete();
+      } finally {
+        await permDispatcher.waitForIdle();
+        await markPermIdle();
+      }
+    },
   });
-  await permDispatcher.waitForIdle();
-  markPermComplete();
-  markPermIdle();
 }
 // ---------------------------------------------------------------------------
 // System command dispatch

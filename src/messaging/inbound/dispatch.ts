@@ -14,7 +14,7 @@
  * - dispatch-commands.ts — system command & permission notification
  */
 
-import type { ClawdbotConfig, RuntimeEnv } from 'openclaw/plugin-sdk';
+import type { ClawdbotConfig, RuntimeEnv } from '../../core/sdk-compat';
 import type { HistoryEntry } from 'openclaw/plugin-sdk/reply-history';
 import { clearHistoryEntriesIfEnabled } from 'openclaw/plugin-sdk/reply-history';
 import type { MessageContext } from '../types';
@@ -295,32 +295,8 @@ async function dispatchNormalMessage(
       toolUseDisplay,
     });
 
-  // Create an AbortController so the abort fast-path can cancel the
-  // underlying LLM request (not just the streaming card UI).
-  const abortController = new AbortController();
-
-  // Register the active dispatcher so the monitor abort fast-path can
-  // terminate the streaming card before this task completes.
-  const queueKey = buildQueueKey(dc.account.accountId, dc.ctx.chatId, dc.ctx.threadId);
-  const activeEntry = {
-    accountId: dc.account.accountId,
-    chatId: dc.ctx.chatId,
-    sourceMessageId: dc.ctx.messageId,
-    rootMessageId: dc.ctx.rootId,
-    threadId: dc.ctx.threadId,
-    abortCard,
-    abortController,
-    suppressDelivery,
-  };
-  if (!registerActiveDispatcher(queueKey, activeEntry)) {
-    dc.log(
-      'feishu[' + dc.account.accountId + ']: source message/topic was recalled during dispatcher setup; dropping turn',
-    );
-    return;
-  }
-
-  dc.log(`feishu[${dc.account.accountId}]: dispatching to agent (session=${effectiveSessionKey})`);
-  log.info(`dispatching to agent (session=${effectiveSessionKey})`);
+  let queueKey: string | undefined;
+  let activeEntry: any;
 
   // Attach the resolved bot-peer (if any) so the outbound `ensureMention`
   // backstop can guarantee an @ even when the LLM forgets. Resolved by the
@@ -331,46 +307,71 @@ async function dispatchNormalMessage(
     : <T>(fn: () => Promise<T>): Promise<T> => fn();
 
   try {
-    const { queuedFinal, counts } = await withBotPeer(() =>
-      dc.core.channel.reply.dispatchReplyFromConfig({
-        ctx: ctxPayload,
-        cfg: dc.accountScopedCfg,
+    await withBotPeer(() =>
+      dc.core.channel.reply.withReplyDispatcher({
         dispatcher,
-        replyOptions: {
-          ...replyOptions,
-          abortSignal: abortController.signal,
-          ...(skillFilter ? { skillFilter } : {}),
+        run: async () => {
+          try {
+            const abortController = new AbortController();
+            queueKey = buildQueueKey(dc.account.accountId, dc.ctx.chatId, dc.ctx.threadId);
+            activeEntry = {
+              accountId: dc.account.accountId,
+              chatId: dc.ctx.chatId,
+              sourceMessageId: dc.ctx.messageId,
+              rootMessageId: dc.ctx.rootId,
+              threadId: dc.ctx.threadId,
+              abortCard,
+              abortController,
+              suppressDelivery,
+            };
+            if (!registerActiveDispatcher(queueKey, activeEntry)) {
+              dc.log(
+                'feishu[' + dc.account.accountId + ']: source message/topic was recalled during dispatcher setup; dropping turn',
+              );
+              return;
+            }
+
+            dc.log(`feishu[${dc.account.accountId}]: dispatching to agent (session=${effectiveSessionKey})`);
+            log.info(`dispatching to agent (session=${effectiveSessionKey})`);
+
+            const { queuedFinal, counts } = await withBotPeer(() =>
+              dc.core.channel.reply.dispatchReplyFromConfig({
+                ctx: ctxPayload,
+                cfg: dc.accountScopedCfg,
+                dispatcher,
+                replyOptions: {
+                  ...replyOptions,
+                  abortSignal: abortController.signal,
+                  ...(skillFilter ? { skillFilter } : {}),
+                },
+              }),
+            );
+
+            await withBotPeer(() => dispatcher.waitForIdle());
+            markFullyComplete();
+
+            if (dc.isGroup && historyKey && chatHistories) {
+              clearHistoryEntriesIfEnabled({
+                historyMap: chatHistories,
+                historyKey,
+                limit: historyLimit,
+              });
+            }
+
+            dc.log(`feishu[${dc.account.accountId}]: dispatch complete (queuedFinal=${queuedFinal}, replies=${counts.final})`);
+            log.info(`dispatch complete (replies=${counts.final}, elapsed=${ticketElapsed()}ms)`);
+          } finally {
+            // Drain deliveries and terminal card work before releasing the core lease.
+            await dispatcher.waitForIdle();
+            await markDispatchIdle();
+          }
         },
       }),
     );
-
-    // Wait for all enqueued deliver() calls in the SDK's sendChain to
-    // complete before marking the dispatch as done.  Without this,
-    // dispatchReplyFromConfig() may return while the final deliver() is
-    // still pending in the Promise chain, causing markFullyComplete() to
-    // block it and leaving completedText incomplete — which in turn makes
-    // the streaming card's final update show truncated content.
-    //
-    // Run under withBotPeer too so any deliveries flushed during waitForIdle
-    // still see the peer context.
-    await withBotPeer(() => dispatcher.waitForIdle());
-
-    markFullyComplete();
-    markDispatchIdle();
-
-    // Clean up consumed history entries
-    if (dc.isGroup && historyKey && chatHistories) {
-      clearHistoryEntriesIfEnabled({
-        historyMap: chatHistories,
-        historyKey,
-        limit: historyLimit,
-      });
-    }
-
-    dc.log(`feishu[${dc.account.accountId}]: dispatch complete (queuedFinal=${queuedFinal}, replies=${counts.final})`);
-    log.info(`dispatch complete (replies=${counts.final}, elapsed=${ticketElapsed()}ms)`);
   } finally {
-    unregisterActiveDispatcher(queueKey, activeEntry);
+    if (queueKey && activeEntry) {
+      unregisterActiveDispatcher(queueKey, activeEntry);
+    }
   }
 }
 

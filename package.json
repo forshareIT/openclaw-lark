@@ -1,7 +1,7 @@
 {
   "name": "@bytedance-dev/custom-openclaw-lark",
-  "version": "2026.7.16-custom.1",
-  "description": "Custom OpenClaw Lark/Feishu channel plugin",
+  "version": "2026.7.16-custom.2",
+  "description": "Custom OpenClaw Lark/Feishu channel plugin (OpenClaw >=2026.11 + Bill Sentinel feedback-v1)",
   "type": "module",
   "exports": {
     ".": {
@@ -39,7 +39,7 @@
     "format": "prettier --write src/**/*.ts",
     "format:check": "prettier --check src/**/*.ts",
     "build:upstream": "tsdown",
-    "prepublishOnly": "pnpm build",
+    "prepublishOnly": "node scripts/build.mjs",
     "pack:custom": "pnpm build && pnpm pack --pack-destination release-custom-lark"
   },
   "dependencies": {
@@ -50,7 +50,7 @@
     "zod": "^4.3.6"
   },
   "peerDependencies": {
-    "openclaw": ">=2026.5.4"
+    "openclaw": ">=2026.11.0"
   },
   "peerDependenciesMeta": {
     "openclaw": {
@@ -68,7 +68,6 @@
     "fs-extra": "^11.3.2",
     "globals": "^16.2.0",
     "minimist": "^1.2.8",
-    "openclaw": "2026.7.1",
     "prettier": "^3.8.1",
     "tsdown": "^0.21.4",
     "typescript": "^5.9.3",
@@ -108,9 +107,14 @@
       "version": "2026.7.16",
       "gitHead": "dde0be3680d6fd5443cab426c8f4b3216266346a"
     },
+    "targetOpenClaw": ">=2026.11.0",
+    "verifiedOpenClaw": "2026.11.10",
     "portedBehavior": {
       "sourcePackageVersion": "2026.7.9",
-      "patchId": "openclaw-lark-group-topic-reply-v10-r5"
+      "patchId": "openclaw-lark-answer-feedback-v1-49a6833b40ad",
+      "billSentinelBranch": "feature/devbox-managed-runtime",
+      "billSentinelCommit": "375c479f73b1e7559bc0b8ff363ec2f9ddf9e183",
+      "revisions": "v1..v21 + feedback-v1"
     }
   }
 }

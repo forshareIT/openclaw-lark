@@ -15,5 +15,22 @@ const result = spawnSync(executable, [], {
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);
 
-mkdirSync(path.join(root, 'dist'), { recursive: true });
-copyFileSync(path.join(root, 'src', 'feedback', 'dashboard.html'), path.join(root, 'dist', 'feedback-dashboard.html'));
+const distDir = path.join(root, 'dist');
+const assetsDir = path.join(distDir, 'feedback-assets');
+mkdirSync(assetsDir, { recursive: true });
+
+// Keep legacy path for dashboard.ts
+copyFileSync(path.join(root, 'src', 'feedback', 'dashboard.html'), path.join(distDir, 'feedback-dashboard.html'));
+
+// Copy all H5 feedback portal static assets served by portal.js
+for (const asset of [
+  'dashboard.html',
+  'portal.html',
+  'portal.css',
+  'portal-client.js',
+  'portal-drafts.js',
+  'portal-case-format.js',
+  'portal-entry-client.js',
+]) {
+  copyFileSync(path.join(root, 'src', 'feedback', asset), path.join(assetsDir, asset));
+}

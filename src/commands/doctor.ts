@@ -8,7 +8,7 @@
  * 按照 doctor_template.md 的格式规范实现。
  */
 
-import type { OpenClawConfig } from 'openclaw/plugin-sdk';
+import type { OpenClawConfig } from '../core/sdk-compat';
 import type * as Lark from '@larksuiteoapi/node-sdk';
 
 import { getEnabledLarkAccounts } from '../core/accounts';

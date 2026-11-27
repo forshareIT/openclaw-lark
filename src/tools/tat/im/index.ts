@@ -6,7 +6,7 @@
  * 统一导出所有即时通讯相关工具的注册函数
  */
 
-import type { OpenClawPluginApi } from 'openclaw/plugin-sdk';
+import type { OpenClawPluginApi } from '../../../core/sdk-compat';
 import { registerFeishuImBotImageTool } from './resource';
 import { registerLarkForwardContextTool } from './forward-context';
 

@@ -9,7 +9,7 @@
  * and unavailable-guard.ts.
  */
 
-import type { ClawdbotConfig } from 'openclaw/plugin-sdk';
+import type { ClawdbotConfig } from '../core/sdk-compat';
 import type { ReplyDispatcher } from 'openclaw/plugin-sdk/reply-runtime';
 import type { FeishuFooterConfig } from '../core/types';
 import type { ResolvedFeedbackConfig } from '../feedback/store';
@@ -164,7 +164,7 @@ export interface CreateFeishuReplyDispatcherParams {
 export interface FeishuReplyDispatcherResult {
   dispatcher: ReplyDispatcher;
   replyOptions: Record<string, unknown>;
-  markDispatchIdle: () => void;
+  markDispatchIdle: () => void | Promise<void>;
   markFullyComplete: () => void;
   abortCard: () => Promise<void>;
   suppressDelivery: (reason?: string) => void;
@@ -183,6 +183,9 @@ export interface FooterSessionMetrics {
   totalTokensFresh?: boolean;
   contextTokens?: number;
   model?: string;
+  modelDisplay?: string;
+  usageScope?: string;
+  promptTokens?: number;
   sessionId?: string;
 }
 
@@ -196,6 +199,9 @@ export interface StreamingCardDeps {
   replyInThread: boolean | undefined;
   toolUseDisplay: ToolUseDisplayConfig;
   progressDisplay: ProgressDisplayMode;
+  nativeProgress?: boolean;
+  bufferFinalUntilComplete?: boolean;
+  completionGuard?: { enabled?: boolean; agentIds?: string[]; maxAttempts?: number };
   resolvedFooter: Required<FeishuFooterConfig>;
   feedback?: {
     turnId: string;

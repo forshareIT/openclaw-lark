@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>回答反馈 · Bill Sentinel</title>
+  <link rel="stylesheet" href="assets/portal.css">
+  <script src="assets/portal-drafts.js" defer></script>
+  <script src="assets/portal-case-format.js" defer></script>
+  <script src="assets/portal-entry-client.js" defer></script>
+  <script src="assets/portal-client.js" defer></script>
+</head>
+<body>
+<main class="feedback-app">
+  <header class="app-header">
+    <div class="title-row"><h1>回答反馈</h1><span id="viewer" class="muted"></span></div>
+    <button id="context-toggle" class="source-context" type="button" hidden aria-expanded="false">
+      <span class="context-label">原问题与回答</span><span id="context-title" class="context-title"></span>
+    </button>
+    <div id="rating-line" class="rating-line" hidden><span>我的评价：<strong id="current-rating"></strong></span><button id="edit-rating" type="button" class="text-button">修改</button></div>
+    <div id="rating-editor" class="ratings" hidden role="group" aria-label="修改我的评价">
+      <label><input type="radio" name="signal" value="helpful">有帮助</label>
+      <label><input type="radio" name="signal" value="resolved">已解决</label>
+      <label><input type="radio" name="signal" value="needs_improvement">需改进</label>
+    </div>
+    <div id="scope-bar" class="scope-bar" hidden><div><strong id="scope-title">共同补充</strong><p id="scope-description">有该回答访问权限的成员可接着完善，个人快评互不影响。</p></div><button id="scope-toggle" type="button" class="text-button" hidden>我的旧版个人记录</button></div>
+  </header>
+  <nav id="tabs" class="tabs" role="tablist" aria-label="回答反馈" hidden>
+    <button id="feedback-tab" type="button" role="tab" aria-selected="true" aria-controls="feedback-pane">共同补充</button>
+    <button id="history-tab" type="button" role="tab" aria-selected="false" aria-controls="history-pane" tabindex="-1">修改记录<span id="history-count" class="count" hidden></span></button>
+  </nav>
+  <div id="status" class="screen-status" role="status" aria-live="polite">正在加载这条回答…</div>
+  <section id="login-panel" class="login-panel" hidden><p>使用飞书身份后，可以共同补充这条回答，并查看自己的评价。</p><a id="login" class="button">使用飞书身份继续</a></section>
+  <section id="entry-panel" class="login-panel entry-panel" hidden><h2>确认当前填写人</h2><p id="entry-hint" role="status" aria-live="polite"></p><div id="entry-actors" class="entry-actors"></div><details id="entry-diagnostics" hidden><summary>诊断信息</summary><pre id="entry-diagnostic-text"></pre></details><button id="retry-entry" type="button" class="secondary" hidden>重新检查卡片确认</button></section>
+  <section id="content" class="content-area" hidden>
+    <div id="feedback-pane" class="scroll-pane" role="tabpanel" aria-labelledby="feedback-tab">
+      <section id="question-answer" class="original-context" hidden><h2>原问题</h2><pre id="question"></pre><h2>原回答</h2><pre id="answer"></pre><p id="truncated" class="muted" hidden>这里只显示已保存片段，完整回答请查看左侧话题。</p></section>
+      <aside class="completion-note"><strong>只填你知道的内容</strong><p>所有项目均为选填，单独补充任意一项即可；修改后会自动保存。</p></aside>
+      <p id="shared-editor" class="field-hint" hidden></p>
+      <form id="feedback-form">
+        <fieldset><legend>改进原因<span class="optional">选填 · 可多选</span></legend>
+          <div class="reason-search-row"><input id="reason-search" type="search" maxlength="60" aria-label="搜索改进原因" placeholder="搜索原因或自定义原因"><button id="clear-reason-search" type="button" class="text-button" hidden>清空</button></div>
+          <p id="reason-search-status" class="field-hint" role="status" aria-live="polite" hidden></p>
+          <p id="quick-context" class="field-hint" hidden></p>
+          <div id="reasons" class="chips reasons"></div>
+          <div id="legacy-reasons" class="chips legacy-choices"></div>
+          <div class="custom-controls"><div id="custom-reasons" class="chips custom-chips"></div><button id="add-reason" type="button" class="add-button">自定义原因</button><button id="more-reasons" type="button" class="text-button more-reasons" aria-expanded="false">更多原因</button></div>
+          <div id="reason-suggestions" class="chips reason-suggestions" hidden></div>
+          <button id="create-search-reason" type="button" class="add-button" hidden></button>
+          <div id="reason-editor" class="inline-editor" hidden><input id="new-reason" maxlength="60" aria-label="新的自定义原因" placeholder="例如：缺少跨期说明"><button id="confirm-reason" type="button" class="secondary">添加</button><button id="cancel-reason" type="button" class="text-button">取消</button></div>
+        </fieldset>
+        <fieldset><legend>业务分类<span class="optional">选填 · 可多选</span></legend>
+          <div class="chips business-row"><div id="business-tags" class="chips business-tags"></div><div id="custom-tags" class="chips custom-chips"></div><button id="add-tag" type="button" class="add-button">自定义标签</button></div>
+          <div id="legacy-business-tags" class="chips legacy-choices"></div>
+          <div id="tag-editor" class="inline-editor" hidden><input id="new-tag" maxlength="60" aria-label="新的自定义标签" placeholder="输入一个业务标签"><button id="confirm-tag" type="button" class="secondary">添加</button><button id="cancel-tag" type="button" class="text-button">取消</button></div>
+        </fieldset>
+        <label class="field" for="comment">问题描述<span class="optional">选填</span></label>
+        <p id="comment-hint" class="field-hint">只评价当前这条回答；补充错误或遗漏即可，无需重复原问题。同话题的其他回答可分别评价。</p>
+        <textarea id="comment" maxlength="4000" rows="2" aria-describedby="comment-hint" placeholder="例如：第 2 条结论有误；遗漏了变更前后的历史口径。"></textarea>
+        <label class="field" for="expected-answer">正确结论 / 处理方式<span class="optional">选填</span></label>
+        <textarea id="expected-answer" maxlength="20000" rows="3" placeholder="正确的结论、判断依据或建议做法。可以粘贴多段文字和 SQL。"></textarea>
+        <label class="verified"><input id="correction-verified" type="checkbox">此结论已由我核对</label>
+        <details id="legacy-resolution" class="legacy-resolution" hidden><summary>原有人工处理记录</summary><p class="muted">历史内容会保留，不需要重复填写。</p><textarea id="human-resolution" rows="3" maxlength="20000" aria-label="原有人工处理记录"></textarea></details>
+        <fieldset class="case-section"><legend>关联 Oncall 工单<span class="optional">选填</span></legend>
+          <div id="case-links" class="case-links"></div>
+          <div class="case-editor"><input id="new-case" maxlength="2048" aria-label="工单链接或编号" placeholder="粘贴工单链接或输入工单 ID"><button id="add-case" type="button" class="secondary">关联</button></div>
+          <div id="case-candidates" class="case-candidates" hidden></div>
+          <p id="case-status" class="field-hint" role="status" aria-live="polite">输入后按回车或点“关联”，确认后自动保存。</p>
+          <p class="field-hint case-help"><strong>去哪里找链接？</strong>在对应 Oncall 群点击群名，在群描述中复制工单入口链接；也可从 Oncall 平台复制工单链接或 ID。</p>
+        </fieldset>
+      </form>
+    </div>
+    <div id="history-pane" class="scroll-pane history-pane" role="tabpanel" aria-labelledby="history-tab" hidden><p class="muted">正在加载修改记录…</p></div>
+  </section>
+  <footer id="save-bar" class="save-bar" hidden>
+    <div class="save-actions"><button id="submit" type="submit" form="feedback-form" disabled>立即保存</button><button id="discard" type="button" class="secondary" hidden>撤销未保存修改</button><button id="reload" type="button" class="secondary" hidden>加载最新</button><span id="revision" class="muted" role="status" aria-live="polite"></span></div>
+    <div id="save-status" role="status" aria-live="polite"></div>
+  </footer>
+</main>
+</body>
+</html>

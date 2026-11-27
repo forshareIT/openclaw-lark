@@ -9,9 +9,8 @@
  * Feishu channel config only retains UI-level detail (`showFullPaths`).
  */
 
-import type { ClawdbotConfig } from 'openclaw/plugin-sdk';
-import { resolveDefaultAgentId } from 'openclaw/plugin-sdk/agent-runtime';
-import { loadSessionStore, resolveSessionStoreEntry, resolveStorePath } from 'openclaw/plugin-sdk/config-runtime';
+import type { ClawdbotConfig } from '../core/sdk-compat';
+import { readSessionEntrySync } from '../core/sdk-compat';
 import type { FeishuConfig } from '../core/types';
 
 export type ToolUseMode = 'off' | 'on' | 'full';
@@ -55,29 +54,11 @@ function resolveEffectiveVerboseMode(params: {
 
 function resolveSessionVerboseMode(cfg: ClawdbotConfig, sessionKey: string, agentId: string): ToolUseMode | undefined {
   try {
-    const cfgWithSession = cfg as { session?: { store?: string }; sessions?: { store?: string } };
-    const sessionStorePath = cfgWithSession.session?.store ?? cfgWithSession.sessions?.store;
-    const storePath = resolveStorePath(sessionStorePath, { agentId });
-    const store = loadSessionStore(storePath);
-    const candidateKeys = resolveCandidateSessionKeys(cfg, sessionKey);
-
-    for (const candidateKey of candidateKeys) {
-      const resolved = resolveSessionStoreEntry({ store, sessionKey: candidateKey });
-      const mode = normalizeToolUseMode(resolved.existing?.verboseLevel);
-      if (mode) return mode;
-      if (resolved.existing) return undefined;
-    }
-    return undefined;
+    const entry = readSessionEntrySync({ cfg, agentId, sessionKey });
+    return normalizeToolUseMode((entry as { verboseLevel?: unknown } | undefined)?.verboseLevel);
   } catch {
     return undefined;
   }
-}
-
-function resolveCandidateSessionKeys(cfg: ClawdbotConfig, sessionKey: string): string[] {
-  const key = sessionKey.trim().toLowerCase();
-  const defaultAgentId = resolveDefaultAgentId(cfg as Record<string, unknown>);
-  const fallbackKey = key.replace(/^(agent):[^:]+:/, `$1:${defaultAgentId}:`);
-  return fallbackKey !== key ? [key, fallbackKey] : [key];
 }
 
 function extractInlineVerboseMode(body?: string): ToolUseMode | undefined {

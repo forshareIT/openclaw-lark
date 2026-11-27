@@ -9,7 +9,7 @@
  * appropriate handlers.
  */
 
-import type { ClawdbotConfig, RuntimeEnv } from 'openclaw/plugin-sdk';
+import { loadRuntimeConfig, type ClawdbotConfig, type RuntimeEnv } from '../core/sdk-compat';
 import type { HistoryEntry } from 'openclaw/plugin-sdk/reply-history';
 import { getEnabledLarkAccounts, getLarkAccount } from '../core/accounts';
 import { LarkClient } from '../core/lark-client';
@@ -84,7 +84,7 @@ async function monitorSingleAccount(params: {
 
   const ctx: MonitorContext = {
     get cfg() {
-      return LarkClient.runtime.config.loadConfig();
+      return loadRuntimeConfig(LarkClient.runtime);
     },
     lark,
     accountId,

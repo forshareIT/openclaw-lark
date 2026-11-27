@@ -16,7 +16,7 @@
 
 import * as Lark from '@larksuiteoapi/node-sdk';
 
-import type { ClawdbotConfig, PluginRuntime } from 'openclaw/plugin-sdk';
+import { loadRuntimeConfig, type ClawdbotConfig, type PluginRuntime } from './sdk-compat';
 import type { MessageDedup } from '../messaging/inbound/dedup';
 import { clearUserNameCache } from '../messaging/inbound/user-name-cache-store';
 import type { FeishuProbeResult, LarkAccount, LarkBrand } from './types';
@@ -32,14 +32,8 @@ const log = larkLogger('core/lark-client');
 // Inject User-Agent into all Feishu SDK requests
 // ---------------------------------------------------------------------------
 
-const GLOBAL_LARK_USER_AGENT_KEY = 'LARK_USER_AGENT';
-
-function installGlobalUserAgent(): void {
-  // node-sdk's built-in interceptor reads global.LARK_USER_AGENT to override User-Agent
-  (globalThis as Record<string, unknown>)[GLOBAL_LARK_USER_AGENT_KEY] = getUserAgent();
-}
-
-installGlobalUserAgent();
+// User-Agent is injected via Lark.defaultHttpInstance request interceptor below
+// instead of mutating globalThis (avoids OpenClaw 2026.11 host-patch lint warnings).
 // Disable axios auto-proxy to prevent HTTP_PROXY env vars from corrupting request URLs.
 // Proxy routing is managed centrally by OpenClaw core's global-agent.
 (Lark.defaultHttpInstance.defaults as Record<string, unknown>).proxy = false;
@@ -496,7 +490,7 @@ injectLarkClient(LarkClient);
  */
 export function getResolvedConfig(fallback: ClawdbotConfig): ClawdbotConfig {
   try {
-    const live = LarkClient.runtime.config.loadConfig() as ClawdbotConfig;
+    const live = loadRuntimeConfig(LarkClient.runtime) as ClawdbotConfig;
     // loadConfig() may return {} (empty config) when runtimeConfigSnapshot
     // has been cleared (e.g. after writeConfigFile, secrets teardown, or
     // concurrent cron race conditions in isolated sessions).  In that case

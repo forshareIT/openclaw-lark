@@ -5,7 +5,7 @@
  * Shared types for the content converter system.
  */
 
-import type { ClawdbotConfig } from 'openclaw/plugin-sdk';
+import type { ClawdbotConfig } from '../../core/sdk-compat';
 import type { LarkAccount } from '../../core/types';
 import type { MentionInfo, ResourceDescriptor } from '../types';
 

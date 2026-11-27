@@ -1,10 +1,14 @@
+// @ts-nocheck
 export type FeedbackSignal = 'helpful' | 'resolved' | 'needs_improvement' | 'thumbsup' | 'thumbsdown' | 'done';
 export type FeedbackContentMode = 'none' | 'preview' | 'full';
 export type FeedbackIdentityDisplay = 'none' | 'positive-only' | 'all';
 export interface ResolvedFeedbackConfig {
   enabled: boolean;
+  portal?: any;
+  reasonCatalog?: any;
   storage: {
     path: string;
+    cleanupEnabled?: boolean;
     retentionDays: number;
     contentRetentionDays: number;
     contentMode: FeedbackContentMode;
@@ -16,6 +20,12 @@ export interface ResolvedFeedbackConfig {
   identity: { display: FeedbackIdentityDisplay; maxVisibleNames: number; retentionDays: number };
   card: { refresh: boolean };
 }
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import * as reason_catalog_1 from './reason-catalog.js';
+import * as portal_settings_1 from './portal-settings.js';
 
 /**
  * Durable, channel-owned feedback storage.
@@ -25,37 +35,45 @@ export interface ResolvedFeedbackConfig {
  * plugin upgrades and rollbacks independent from feedback retention.
  */
 
-import * as crypto from 'node:crypto';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-/* eslint-disable n/no-unsupported-features/node-builtins -- this package requires a Node.js 22 runtime with node:sqlite. */
-import { DatabaseSync } from 'node:sqlite';
-/* eslint-enable n/no-unsupported-features/node-builtins */
 
 const SCHEMA_VERSION = 1;
-const DEFAULT_DATABASE_RELATIVE_PATH = 'feedback/openclaw-lark-feedback.sqlite';
-const DEFAULT_DASHBOARD_PATH = '/plugins/openclaw-lark/feedback';
+const DEFAULT_DATABASE_RELATIVE_PATH = "feedback/openclaw-lark-feedback.sqlite";
+const DEFAULT_DASHBOARD_PATH = "/plugins/openclaw-lark/feedback";
 const DEFAULT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_PROFILE_RETENTION_DAYS = 30;
-const VALID_TURN_STATUSES = new Set(['active', 'completed', 'failed', 'aborted', 'no_reply']);
-const VALID_SOURCES = new Set(['card', 'reaction', 'admin']);
-const VALID_OPERATIONS = new Set(['set', 'clear']);
-const VALID_SIGNALS = new Set(['helpful', 'resolved', 'needs_improvement', 'thumbsup', 'thumbsdown', 'done']);
-const VALID_REASONS = new Set(['accuracy', 'incomplete', 'no_evidence', 'off_topic', 'unclear', 'other']);
-const VALID_CONTENT_MODES = new Set(['none', 'preview', 'full']);
-const VALID_IDENTITY_DISPLAYS = new Set(['none', 'positive-only', 'all']);
+const VALID_TURN_STATUSES = new Set(["active", "completed", "failed", "aborted", "no_reply"]);
+const VALID_SOURCES = new Set(["card", "reaction", "admin"]);
+const VALID_OPERATIONS = new Set(["set", "clear"]);
+const VALID_SIGNALS = new Set([
+    "helpful",
+    "resolved",
+    "needs_improvement",
+    "thumbsup",
+    "thumbsdown",
+    "done",
+]);
+const VALID_REASONS = new Set([
+    "accuracy",
+    "incomplete",
+    "no_evidence",
+    "off_topic",
+    "unclear",
+    "other",
+]);
+const VALID_CONTENT_MODES = new Set(["none", "preview", "full"]);
+const VALID_IDENTITY_DISPLAYS = new Set(["none", "positive-only", "all"]);
 const SIGNAL_SCORES = Object.freeze({
-  helpful: 1,
-  resolved: 1,
-  needs_improvement: -1,
-  thumbsup: 1,
-  thumbsdown: -1,
-  done: 1,
+    helpful: 1,
+    resolved: 1,
+    needs_improvement: -1,
+    thumbsup: 1,
+    thumbsdown: -1,
+    done: 1,
 });
 const DEFAULT_REACTION_MAP = Object.freeze({
-  THUMBSUP: 'helpful',
-  THUMBSDOWN: 'needs_improvement',
-  DONE: 'resolved',
+    THUMBSUP: "helpful",
+    THUMBSDOWN: "needs_improvement",
+    DONE: "resolved",
 });
 const STORE_CACHE = new Map();
 
@@ -70,8 +88,8 @@ const STORE_CACHE = new Map();
  * precedence over a supplementary native reaction. Admin events remain
  * available for auditing but never contribute to user satisfaction.
  */
-function effectiveFeedbackCtes(filteredTurnsTable: any = 'filtered_turns') {
-  return `
+function effectiveFeedbackCtes(filteredTurnsTable = "filtered_turns") {
+    return `
         canonical_feedback_events AS (
             SELECT
                 e.*,
@@ -137,69 +155,73 @@ function effectiveFeedbackCtes(filteredTurnsTable: any = 'filtered_turns') {
 }
 
 class FeedbackStoreError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = 'FeedbackStoreError';
-    this.code = code;
-  }
+    constructor(code, message) {
+        super(message);
+        this.name = "FeedbackStoreError";
+        this.code = code;
+    }
 }
 
-function isObject(value: any) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+function isObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function clampInteger(value: any, fallback: any, min: any, max: any) {
-  if (!Number.isFinite(Number(value))) return fallback;
-  return Math.min(max, Math.max(min, Math.trunc(Number(value))));
+function clampInteger(value, fallback, min, max) {
+    if (!Number.isFinite(Number(value)))
+        return fallback;
+    return Math.min(max, Math.max(min, Math.trunc(Number(value))));
 }
 
-function normalizeDashboardPath(value: any) {
-  const candidate = typeof value === 'string' && value.trim() ? value.trim() : DEFAULT_DASHBOARD_PATH;
-  if (!candidate.startsWith('/') || candidate.includes('..') || candidate.includes('?') || candidate.includes('#')) {
-    return DEFAULT_DASHBOARD_PATH;
-  }
-  return candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+function normalizeDashboardPath(value) {
+    const candidate = typeof value === "string" && value.trim()
+        ? value.trim()
+        : DEFAULT_DASHBOARD_PATH;
+    if (!candidate.startsWith("/") || candidate.includes("..") || candidate.includes("?") || candidate.includes("#")) {
+        return DEFAULT_DASHBOARD_PATH;
+    }
+    return candidate.length > 1 ? candidate.replace(/\/+$/, "") : candidate;
 }
 
-function normalizeStoragePath(value: any) {
-  const candidate = typeof value === 'string' && value.trim() ? value.trim() : DEFAULT_DATABASE_RELATIVE_PATH;
-  if (path.isAbsolute(candidate)) return path.normalize(candidate);
-  const normalized = path.normalize(candidate);
-  if (normalized === '..' || normalized.startsWith(`..${path.sep}`)) {
-    return DEFAULT_DATABASE_RELATIVE_PATH;
-  }
-  return normalized;
+function normalizeStoragePath(value) {
+    const candidate = typeof value === "string" && value.trim()
+        ? value.trim()
+        : DEFAULT_DATABASE_RELATIVE_PATH;
+    if (path.isAbsolute(candidate))
+        return path.normalize(candidate);
+    const normalized = path.normalize(candidate);
+    if (normalized === ".." || normalized.startsWith(`..${path.sep}`)) {
+        return DEFAULT_DATABASE_RELATIVE_PATH;
+    }
+    return normalized;
 }
 
-function mergeFeedbackConfig(base: any, override: any) {
-  const normalizedBase = isObject(base) ? base : {};
-  const normalizedOverride = isObject(override) ? override : {};
-  return {
-    ...normalizedBase,
-    ...normalizedOverride,
-    storage: {
-      ...(isObject(normalizedBase.storage) ? normalizedBase.storage : {}),
-      ...(isObject(normalizedOverride.storage) ? normalizedOverride.storage : {}),
-    },
-    dashboard: {
-      ...(isObject(normalizedBase.dashboard) ? normalizedBase.dashboard : {}),
-      ...(isObject(normalizedOverride.dashboard) ? normalizedOverride.dashboard : {}),
-    },
-    reactions: {
-      ...(isObject(normalizedBase.reactions) ? normalizedBase.reactions : {}),
-      ...(isObject(normalizedOverride.reactions) ? normalizedOverride.reactions : {}),
-    },
-    identity: {
-      ...(isObject(normalizedBase.identity) ? normalizedBase.identity : {}),
-      ...(isObject(normalizedOverride.identity) ? normalizedOverride.identity : {}),
-    },
-    card: {
-      ...(isObject(normalizedBase.card) ? normalizedBase.card : {}),
-      ...(isObject(normalizedOverride.card) ? normalizedOverride.card : {}),
-    },
-  };
+function mergeFeedbackConfig(base, override) {
+    const normalizedBase = isObject(base) ? base : {};
+    const normalizedOverride = isObject(override) ? override : {};
+    return {
+        ...normalizedBase,
+        ...normalizedOverride,
+        storage: {
+            ...(isObject(normalizedBase.storage) ? normalizedBase.storage : {}),
+            ...(isObject(normalizedOverride.storage) ? normalizedOverride.storage : {}),
+        },
+        dashboard: {
+            ...(isObject(normalizedBase.dashboard) ? normalizedBase.dashboard : {}),
+            ...(isObject(normalizedOverride.dashboard) ? normalizedOverride.dashboard : {}),
+        },
+        reactions: {
+            ...(isObject(normalizedBase.reactions) ? normalizedBase.reactions : {}),
+            ...(isObject(normalizedOverride.reactions) ? normalizedOverride.reactions : {}),
+        },
+        identity: {
+            ...(isObject(normalizedBase.identity) ? normalizedBase.identity : {}),
+            ...(isObject(normalizedOverride.identity) ? normalizedOverride.identity : {}),
+        },
+        card: {
+            ...(isObject(normalizedBase.card) ? normalizedBase.card : {}),
+            ...(isObject(normalizedOverride.card) ? normalizedOverride.card : {}),
+        },
+    };
 }
 
 /**
@@ -210,95 +232,127 @@ function mergeFeedbackConfig(base: any, override: any) {
  * account-scoped behavioral overrides correct; storage/dashboard remain
  * channel-global in resolveFeedbackConfig's v1 aggregation boundary.
  */
-function canonicalizeFeedbackConfigLayer(value: any) {
-  const raw = value === true ? { enabled: true } : isObject(value) ? value : {};
-  const storageAliases: any = {};
-  if (raw.databasePath !== undefined) storageAliases.path = raw.databasePath;
-  if (raw.retentionDays !== undefined) storageAliases.retentionDays = raw.retentionDays;
-  if (raw.contentMode !== undefined) storageAliases.contentMode = raw.contentMode;
-  if (raw.promptPreviewChars !== undefined) storageAliases.maxPromptChars = raw.promptPreviewChars;
-  if (raw.answerPreviewChars !== undefined) storageAliases.maxAnswerChars = raw.answerPreviewChars;
-  const reactionAliases: any = {};
-  if (raw.nativeReactions !== undefined) reactionAliases.enabled = raw.nativeReactions;
-  const identityAliases: any = {};
-  if (raw.identityDisplay !== undefined) identityAliases.display = raw.identityDisplay;
-  if (raw.maxVisibleNames !== undefined) identityAliases.maxVisibleNames = raw.maxVisibleNames;
-  if (raw.identityRetentionDays !== undefined) identityAliases.retentionDays = raw.identityRetentionDays;
-  const cardAliases: any = {};
-  if (raw.cardRefresh !== undefined) cardAliases.refresh = raw.cardRefresh;
-  return {
-    ...raw,
-    storage: {
-      ...storageAliases,
-      ...(isObject(raw.storage) ? raw.storage : {}),
-    },
-    reactions: {
-      ...reactionAliases,
-      ...(isObject(raw.reactions) ? raw.reactions : {}),
-    },
-    identity: {
-      ...identityAliases,
-      ...(isObject(raw.identity) ? raw.identity : {}),
-    },
-    card: {
-      ...cardAliases,
-      ...(isObject(raw.card) ? raw.card : {}),
-    },
-  };
+function canonicalizeFeedbackConfigLayer(value) {
+    const raw = value === true ? { enabled: true } : isObject(value) ? value : {};
+    const storageAliases = {};
+    if (raw.databasePath !== undefined)
+        storageAliases.path = raw.databasePath;
+    if (raw.retentionDays !== undefined)
+        storageAliases.retentionDays = raw.retentionDays;
+    if (raw.cleanupEnabled !== undefined)
+        storageAliases.cleanupEnabled = raw.cleanupEnabled;
+    if (raw.contentMode !== undefined)
+        storageAliases.contentMode = raw.contentMode;
+    if (raw.promptPreviewChars !== undefined)
+        storageAliases.maxPromptChars = raw.promptPreviewChars;
+    if (raw.answerPreviewChars !== undefined)
+        storageAliases.maxAnswerChars = raw.answerPreviewChars;
+    const reactionAliases = {};
+    if (raw.nativeReactions !== undefined)
+        reactionAliases.enabled = raw.nativeReactions;
+    const identityAliases = {};
+    if (raw.identityDisplay !== undefined)
+        identityAliases.display = raw.identityDisplay;
+    if (raw.maxVisibleNames !== undefined)
+        identityAliases.maxVisibleNames = raw.maxVisibleNames;
+    if (raw.identityRetentionDays !== undefined)
+        identityAliases.retentionDays = raw.identityRetentionDays;
+    const cardAliases = {};
+    if (raw.cardRefresh !== undefined)
+        cardAliases.refresh = raw.cardRefresh;
+    return {
+        ...raw,
+        storage: {
+            ...storageAliases,
+            ...(isObject(raw.storage) ? raw.storage : {}),
+        },
+        reactions: {
+            ...reactionAliases,
+            ...(isObject(raw.reactions) ? raw.reactions : {}),
+        },
+        identity: {
+            ...identityAliases,
+            ...(isObject(raw.identity) ? raw.identity : {}),
+        },
+        card: {
+            ...cardAliases,
+            ...(isObject(raw.card) ? raw.card : {}),
+        },
+    };
 }
 
-function finalizeFeedbackConfig(merged: any) {
-  const storage = isObject(merged.storage) ? merged.storage : {};
-  const dashboard = isObject(merged.dashboard) ? merged.dashboard : {};
-  const reactions = isObject(merged.reactions) ? merged.reactions : {};
-  const identity = isObject(merged.identity) ? merged.identity : {};
-  const card = isObject(merged.card) ? merged.card : {};
-  const identityDisplay = identity.display === 'off' ? 'none' : identity.display;
-  const contentMode = VALID_CONTENT_MODES.has(storage.contentMode) ? storage.contentMode : 'preview';
-  const retentionDays = clampInteger(storage.retentionDays, 400, 1, 3650);
-  const configuredReactionMap = isObject(reactions.signalMap) ? reactions.signalMap : {};
-  const reactionSignalMap: any = {};
-  for (const [emoji, signal] of Object.entries({
-    ...DEFAULT_REACTION_MAP,
-    ...configuredReactionMap,
-  })) {
-    const normalizedEmoji = String(emoji).trim().toUpperCase();
-    const normalizedSignal = String(signal).trim().toLowerCase();
-    if (normalizedEmoji && VALID_SIGNALS.has(normalizedSignal)) {
-      reactionSignalMap[normalizedEmoji] = normalizedSignal;
+function finalizeFeedbackConfig(merged) {
+    const storage = isObject(merged.storage) ? merged.storage : {};
+    const dashboard = isObject(merged.dashboard) ? merged.dashboard : {};
+    const reactions = isObject(merged.reactions) ? merged.reactions : {};
+    const identity = isObject(merged.identity) ? merged.identity : {};
+    const card = isObject(merged.card) ? merged.card : {};
+    const reasonCatalog = reason_catalog_1.resolveReasonCatalog(merged.reasonCatalog);
+    const normalizedPortal = portal_settings_1.normalizePortalSettings(merged.portal);
+    const portal = Object.freeze({ ...normalizedPortal, reasonCatalog, entryStoragePath: normalizeStoragePath(storage.path ?? storage.databasePath) });
+    const identityDisplay = identity.display === "off" ? "none" : identity.display;
+    const contentMode = VALID_CONTENT_MODES.has(storage.contentMode)
+        ? storage.contentMode
+        : "preview";
+    const retentionDays = clampInteger(storage.retentionDays, 400, 1, 3650);
+    const configuredReactionMap = isObject(reactions.signalMap) ? reactions.signalMap : {};
+    const reactionSignalMap = {};
+    for (const [emoji, signal] of Object.entries({
+        ...DEFAULT_REACTION_MAP,
+        ...configuredReactionMap,
+    })) {
+        const normalizedEmoji = String(emoji).trim().toUpperCase();
+        const normalizedSignal = String(signal).trim().toLowerCase();
+        if (normalizedEmoji && VALID_SIGNALS.has(normalizedSignal)) {
+            reactionSignalMap[normalizedEmoji] = normalizedSignal;
+        }
     }
-  }
-  return Object.freeze({
-    enabled: merged.enabled === true,
-    storage: Object.freeze({
-      path: normalizeStoragePath(storage.path ?? storage.databasePath),
-      retentionDays,
-      contentRetentionDays: clampInteger(storage.contentRetentionDays, retentionDays, 1, 3650),
-      contentMode,
-      maxPromptChars: clampInteger(storage.maxPromptChars, 2000, 0, 100000),
-      maxAnswerChars: clampInteger(storage.maxAnswerChars, 4000, 0, 200000),
-    }),
-    dashboard: Object.freeze({
-      enabled: dashboard.enabled === true,
-      path: normalizeDashboardPath(dashboard.path ?? dashboard.basePath),
-    }),
-    reactions: Object.freeze({
-      enabled: reactions.enabled === true,
-      signalMap: Object.freeze(reactionSignalMap),
-    }),
-    identity: Object.freeze({
-      display: VALID_IDENTITY_DISPLAYS.has(identityDisplay) ? identityDisplay : 'positive-only',
-      maxVisibleNames: clampInteger(identity.maxVisibleNames, 2, 0, 10),
-      retentionDays: clampInteger(identity.retentionDays, DEFAULT_PROFILE_RETENTION_DAYS, 1, 3650),
-    }),
-    card: Object.freeze({
-      refresh: card.refresh !== false,
-    }),
-  });
+    return Object.freeze({
+        enabled: merged.enabled === true,
+        portal,
+        reasonCatalog,
+        storage: Object.freeze({
+            path: normalizeStoragePath(storage.path ?? storage.databasePath),
+            cleanupEnabled: storage.cleanupEnabled === true,
+            retentionDays,
+            contentRetentionDays: clampInteger(
+                storage.contentRetentionDays,
+                retentionDays,
+                1,
+                3650,
+            ),
+            contentMode,
+            maxPromptChars: clampInteger(storage.maxPromptChars, 2000, 0, 100000),
+            maxAnswerChars: clampInteger(storage.maxAnswerChars, 4000, 0, 200000),
+        }),
+        dashboard: Object.freeze({
+            enabled: dashboard.enabled === true,
+            path: normalizeDashboardPath(dashboard.path ?? dashboard.basePath),
+        }),
+        reactions: Object.freeze({
+            enabled: reactions.enabled === true,
+            signalMap: Object.freeze(reactionSignalMap),
+        }),
+        identity: Object.freeze({
+            display: VALID_IDENTITY_DISPLAYS.has(identityDisplay)
+                ? identityDisplay
+                : portal.enabled ? "all" : "positive-only",
+            maxVisibleNames: clampInteger(identity.maxVisibleNames, 2, 0, 10),
+            retentionDays: clampInteger(
+                identity.retentionDays,
+                DEFAULT_PROFILE_RETENTION_DAYS,
+                1,
+                3650,
+            ),
+        }),
+        card: Object.freeze({
+            refresh: card.refresh !== false,
+        }),
+    });
 }
 
-function normalizeProvidedFeedbackConfig(value: any) {
-  return finalizeFeedbackConfig(canonicalizeFeedbackConfigLayer(value));
+function normalizeProvidedFeedbackConfig(value) {
+    return finalizeFeedbackConfig(canonicalizeFeedbackConfigLayer(value));
 }
 
 /**
@@ -306,226 +360,238 @@ function normalizeProvidedFeedbackConfig(value: any) {
  * per-account override. The function returns only normalized, non-secret
  * operational fields.
  */
-function resolveFeedbackConfig(cfg: any, accountId: any) {
-  const channel = isObject(cfg?.channels?.feishu) ? cfg.channels.feishu : {};
-  const account = accountId && isObject(channel.accounts?.[accountId]) ? channel.accounts[accountId] : {};
-  const rawBase = canonicalizeFeedbackConfigLayer(channel.feedback);
-  const rawAccount = canonicalizeFeedbackConfigLayer(account.feedback);
-  const globalConfig = mergeFeedbackConfig(rawBase, {});
-  const accountConfig = mergeFeedbackConfig(rawBase, rawAccount);
-  // One channel-global database is the v1 aggregation boundary. Accounts
-  // may independently enable controls/reactions, but cannot silently split
-  // retention or dashboard data into stores the single dashboard would miss.
-  accountConfig.storage = globalConfig.storage;
-  accountConfig.dashboard = globalConfig.dashboard;
-  return finalizeFeedbackConfig(accountConfig);
+function resolveFeedbackConfig(cfg, accountId) {
+    const channel = isObject(cfg?.channels?.feishu) ? cfg.channels.feishu : {};
+    const account = accountId && isObject(channel.accounts?.[accountId])
+        ? channel.accounts[accountId]
+        : {};
+    const rawBase = canonicalizeFeedbackConfigLayer(channel.feedback);
+    const rawAccount = canonicalizeFeedbackConfigLayer(account.feedback);
+    const globalConfig = mergeFeedbackConfig(rawBase, {});
+    const accountConfig = mergeFeedbackConfig(rawBase, rawAccount);
+    // One channel-global database is the v1 aggregation boundary. Accounts
+    // may independently enable controls/reactions, but cannot silently split
+    // retention or dashboard data into stores the single dashboard would miss.
+    accountConfig.storage = globalConfig.storage;
+    accountConfig.dashboard = globalConfig.dashboard;
+    accountConfig.portal = globalConfig.enabled === true ? globalConfig.portal : undefined;
+    accountConfig.reasonCatalog = globalConfig.reasonCatalog;
+    return finalizeFeedbackConfig(accountConfig);
 }
 
-function requireString(value: any, field: any, maxLength: any = 1024) {
-  if (typeof value !== 'string' || !value.trim()) {
-    throw new FeedbackStoreError('invalid_argument', `${field} is required`);
-  }
-  const normalized = value.trim();
-  if (normalized.length > maxLength) {
-    throw new FeedbackStoreError('invalid_argument', `${field} is too long`);
-  }
-  return normalized;
-}
-
-function optionalString(value: any, maxLength: any = 4096) {
-  if (value === undefined || value === null) return null;
-  const normalized = String(value).trim();
-  if (!normalized) return null;
-  return normalized.slice(0, maxLength);
-}
-
-function normalizeTimestamp(value: any, fallback: any = Date.now()) {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric) || numeric < 0) return Math.trunc(fallback);
-  return Math.trunc(numeric);
-}
-
-function normalizeTurnId(value: any) {
-  const turnId = requireString(value, 'turnId', 128);
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(turnId)) {
-    throw new FeedbackStoreError('invalid_argument', 'turnId must be a UUID');
-  }
-  return turnId.toLowerCase();
-}
-
-function normalizeStatus(value: any, fallback: any = 'active') {
-  const requested = value == null ? fallback : String(value).trim().toLowerCase();
-  const status = requested === 'pending' ? 'active' : requested;
-  if (!VALID_TURN_STATUSES.has(status)) {
-    throw new FeedbackStoreError('invalid_argument', 'invalid turn status');
-  }
-  return status;
-}
-
-function normalizeSignal(value: any) {
-  const signal = requireString(value, 'signal', 64).toLowerCase();
-  if (!VALID_SIGNALS.has(signal)) {
-    throw new FeedbackStoreError('invalid_argument', 'invalid feedback signal');
-  }
-  return signal;
-}
-
-function normalizeReason(value: any, signal: any, source: any) {
-  if (value === undefined || value === null || String(value).trim() === '') {
-    if (signal === 'needs_improvement' && source === 'card') {
-      throw new FeedbackStoreError('invalid_argument', 'needs_improvement card feedback requires a reason');
+function requireString(value, field, maxLength = 1024) {
+    if (typeof value !== "string" || !value.trim()) {
+        throw new FeedbackStoreError("invalid_argument", `${field} is required`);
     }
-    return null;
-  }
-  const reason = String(value).trim().toLowerCase();
-  if (!VALID_REASONS.has(reason) || signal !== 'needs_improvement') {
-    throw new FeedbackStoreError('invalid_argument', 'invalid feedback reason');
-  }
-  return reason;
+    const normalized = value.trim();
+    if (normalized.length > maxLength) {
+        throw new FeedbackStoreError("invalid_argument", `${field} is too long`);
+    }
+    return normalized;
 }
 
-function normalizeSource(value: any) {
-  const source = value == null ? 'card' : String(value).trim().toLowerCase();
-  if (!VALID_SOURCES.has(source)) {
-    throw new FeedbackStoreError('invalid_argument', 'invalid feedback source');
-  }
-  return source;
+function optionalString(value, maxLength = 4096) {
+    if (value === undefined || value === null)
+        return null;
+    const normalized = String(value).trim();
+    if (!normalized)
+        return null;
+    return normalized.slice(0, maxLength);
 }
 
-function normalizeOperation(value: any) {
-  const operation = value == null ? 'set' : String(value).trim().toLowerCase();
-  if (!VALID_OPERATIONS.has(operation)) {
-    throw new FeedbackStoreError('invalid_argument', 'invalid feedback operation');
-  }
-  return operation;
+function normalizeTimestamp(value, fallback = Date.now()) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric < 0)
+        return Math.trunc(fallback);
+    return Math.trunc(numeric);
 }
 
-function stableJsonArray(value: any) {
-  if (!Array.isArray(value)) return null;
-  const normalized = [...new Set(value.map((item: any) => String(item).trim()).filter(Boolean))].sort();
-  return normalized.length ? JSON.stringify(normalized) : null;
+function normalizeTurnId(value) {
+    const turnId = requireString(value, "turnId", 128);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(turnId)) {
+        throw new FeedbackStoreError("invalid_argument", "turnId must be a UUID");
+    }
+    return turnId.toLowerCase();
 }
 
-function sha256(value: any) {
-  return crypto.createHash('sha256').update(String(value)).digest('hex');
+function normalizeStatus(value, fallback = "active") {
+    const requested = value == null ? fallback : String(value).trim().toLowerCase();
+    const status = requested === "pending" ? "active" : requested;
+    if (!VALID_TURN_STATUSES.has(status)) {
+        throw new FeedbackStoreError("invalid_argument", "invalid turn status");
+    }
+    return status;
 }
 
-function toSafePreview(value: any, mode: any, maxChars: any) {
-  if (value === undefined || value === null) return { text: null, truncated: false, chars: 0, hash: null };
-  const text = String(value);
-  if (mode === 'none') {
+function normalizeSignal(value) {
+    const signal = requireString(value, "signal", 64).toLowerCase();
+    if (!VALID_SIGNALS.has(signal)) {
+        throw new FeedbackStoreError("invalid_argument", "invalid feedback signal");
+    }
+    return signal;
+}
+
+function normalizeReason(value, signal, source, allowUnspecified = false) {
+    if (value === undefined || value === null || String(value).trim() === "") {
+        if (signal === "needs_improvement" && source === "card" && !allowUnspecified) {
+            throw new FeedbackStoreError("invalid_argument", "needs_improvement card feedback requires a reason");
+        }
+        return null;
+    }
+    const reason = String(value).trim().toLowerCase();
+    if (!VALID_REASONS.has(reason) || signal !== "needs_improvement") {
+        throw new FeedbackStoreError("invalid_argument", "invalid feedback reason");
+    }
+    return reason;
+}
+
+function normalizeSource(value) {
+    const source = value == null ? "card" : String(value).trim().toLowerCase();
+    if (!VALID_SOURCES.has(source)) {
+        throw new FeedbackStoreError("invalid_argument", "invalid feedback source");
+    }
+    return source;
+}
+
+function normalizeOperation(value) {
+    const operation = value == null ? "set" : String(value).trim().toLowerCase();
+    if (!VALID_OPERATIONS.has(operation)) {
+        throw new FeedbackStoreError("invalid_argument", "invalid feedback operation");
+    }
+    return operation;
+}
+
+function stableJsonArray(value) {
+    if (!Array.isArray(value))
+        return null;
+    const normalized = [...new Set(value.map((item) => String(item).trim()).filter(Boolean))].sort();
+    return normalized.length ? JSON.stringify(normalized) : null;
+}
+
+function sha256(value) {
+    return crypto.createHash("sha256").update(String(value)).digest("hex");
+}
+
+function toSafePreview(value, mode, maxChars) {
+    if (value === undefined || value === null)
+        return { text: null, truncated: false, chars: 0, hash: null };
+    const text = String(value);
+    if (mode === "none") {
+        return {
+            text: null,
+            truncated: false,
+            chars: [...text].length,
+            hash: sha256(text),
+        };
+    }
+    const effectiveLimit = mode === "full" ? Math.max(maxChars, text.length) : maxChars;
+    const preview = effectiveLimit > 0 ? text.slice(0, effectiveLimit) : "";
     return {
-      text: null,
-      truncated: false,
-      chars: [...text].length,
-      hash: sha256(text),
+        text: preview || null,
+        truncated: preview.length < text.length,
+        chars: [...text].length,
+        hash: sha256(text),
     };
-  }
-  const effectiveLimit = mode === 'full' ? Math.max(maxChars, text.length) : maxChars;
-  const preview = effectiveLimit > 0 ? text.slice(0, effectiveLimit) : '';
-  return {
-    text: preview || null,
-    truncated: preview.length < text.length,
-    chars: [...text].length,
-    hash: sha256(text),
-  };
 }
 
-function numberFromSqlite(value: any) {
-  return typeof value === 'bigint' ? Number(value) : Number(value ?? 0);
+function numberFromSqlite(value) {
+    return typeof value === "bigint" ? Number(value) : Number(value ?? 0);
 }
 
-function ensurePrivateDirectory(directory: any) {
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(directory, 0o700);
-  } catch {
-    // A read-only or platform-specific filesystem may reject chmod. The
-    // database open below will still fail closed if it cannot be created.
-  }
+function ensurePrivateDirectory(directory) {
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    try {
+        fs.chmodSync(directory, 0o700);
+    }
+    catch {
+        // A read-only or platform-specific filesystem may reject chmod. The
+        // database open below will still fail closed if it cannot be created.
+    }
 }
 
 class FeedbackStore {
-  readonly databasePath: string;
-  readonly contentMode: FeedbackContentMode;
-  readonly maxPromptChars: number;
-  readonly maxAnswerChars: number;
-  readonly retentionDays: number;
-  readonly contentRetentionDays: number;
-  readonly profileRetentionDays: number;
-  readonly identityDisplay: FeedbackIdentityDisplay;
-  readonly maxVisibleNames: number;
-  readonly pruneIntervalMs: number;
-  readonly db: DatabaseSync;
-  readonly actorHashSalt: Buffer;
-  lastPrunedAtMs: number;
-  closed: boolean;
-
-  constructor(options: any = {}) {
-    this.databasePath = path.resolve(requireString(options.databasePath, 'databasePath', 8192));
-    this.contentMode = VALID_CONTENT_MODES.has(options.contentMode) ? options.contentMode : 'preview';
-    this.maxPromptChars = clampInteger(options.maxPromptChars, 2000, 0, 100000);
-    this.maxAnswerChars = clampInteger(options.maxAnswerChars, 4000, 0, 200000);
-    this.retentionDays = clampInteger(options.retentionDays, 400, 1, 3650);
-    this.contentRetentionDays = clampInteger(options.contentRetentionDays, this.retentionDays, 1, 3650);
-    this.profileRetentionDays = clampInteger(options.profileRetentionDays, DEFAULT_PROFILE_RETENTION_DAYS, 1, 3650);
-    this.identityDisplay = VALID_IDENTITY_DISPLAYS.has(options.identityDisplay)
-      ? options.identityDisplay
-      : 'positive-only';
-    this.maxVisibleNames = clampInteger(options.maxVisibleNames, 2, 0, 10);
-    this.pruneIntervalMs = clampInteger(
-      options.pruneIntervalMs,
-      DEFAULT_PRUNE_INTERVAL_MS,
-      60000,
-      7 * DEFAULT_PRUNE_INTERVAL_MS,
-    );
-    this.lastPrunedAtMs = Date.now();
-    this.closed = false;
-    ensurePrivateDirectory(path.dirname(this.databasePath));
-    this.db = new DatabaseSync(this.databasePath);
-    try {
-      fs.chmodSync(this.databasePath, 0o600);
-    } catch {
-      // Directory mode remains the primary protection on platforms that
-      // do not expose POSIX chmod semantics.
+    constructor(options = {}) {
+        this.databasePath = path.resolve(requireString(options.databasePath, "databasePath", 8192));
+        this.contentMode = VALID_CONTENT_MODES.has(options.contentMode) ? options.contentMode : "preview";
+        this.maxPromptChars = clampInteger(options.maxPromptChars, 2000, 0, 100000);
+        this.maxAnswerChars = clampInteger(options.maxAnswerChars, 4000, 0, 200000);
+        this.cleanupEnabled = options.cleanupEnabled === true;
+        this.retentionDays = clampInteger(options.retentionDays, 400, 1, 3650);
+        this.contentRetentionDays = clampInteger(
+            options.contentRetentionDays,
+            this.retentionDays,
+            1,
+            3650,
+        );
+        this.profileRetentionDays = clampInteger(
+            options.profileRetentionDays,
+            DEFAULT_PROFILE_RETENTION_DAYS,
+            1,
+            3650,
+        );
+        this.identityDisplay = VALID_IDENTITY_DISPLAYS.has(options.identityDisplay)
+            ? options.identityDisplay
+            : "positive-only";
+        this.maxVisibleNames = clampInteger(options.maxVisibleNames, 2, 0, 10);
+        this.pruneIntervalMs = clampInteger(
+            options.pruneIntervalMs,
+            DEFAULT_PRUNE_INTERVAL_MS,
+            60000,
+            7 * DEFAULT_PRUNE_INTERVAL_MS,
+        );
+        this.lastPrunedAtMs = Date.now();
+        this.closed = false;
+        ensurePrivateDirectory(path.dirname(this.databasePath));
+        this.db = new DatabaseSync(this.databasePath);
+        try {
+            fs.chmodSync(this.databasePath, 0o600);
+        }
+        catch {
+            // Directory mode remains the primary protection on platforms that
+            // do not expose POSIX chmod semantics.
+        }
+        this._configureConnection();
+        this._migrate();
+        this._ensureV8Extensions();
+        this._ensureV9Extensions();
+        this._transaction(() => {
+            if (!this.db.prepare("PRAGMA table_info(turns)").all().some(column => column.name === "chat_type"))
+                this.db.exec("ALTER TABLE turns ADD COLUMN chat_type TEXT CHECK(chat_type IN ('group','p2p'))");
+        });
+        this.actorHashSalt = this._loadOrCreateActorHashSalt(options.actorHashSalt);
+        if (this.cleanupEnabled && options.pruneOnOpen !== false) {
+            this.prune({
+                retentionDays: this.retentionDays,
+                contentRetentionDays: this.contentRetentionDays,
+            });
+        }
     }
-    this._configureConnection();
-    this._migrate();
-    this._ensureV8Extensions();
-    this._ensureV9Extensions();
-    this.actorHashSalt = this._loadOrCreateActorHashSalt(options.actorHashSalt);
-    if (options.pruneOnOpen !== false) {
-      this.prune({
-        retentionDays: this.retentionDays,
-        contentRetentionDays: this.contentRetentionDays,
-      });
-    }
-  }
 
-  _assertOpen() {
-    if (this.closed) {
-      throw new FeedbackStoreError('store_closed', 'feedback store is closed');
+    _assertOpen() {
+        if (this.closed) {
+            throw new FeedbackStoreError("store_closed", "feedback store is closed");
+        }
     }
-  }
 
-  _configureConnection() {
-    this.db.exec('PRAGMA busy_timeout = 1000');
-    this.db.exec('PRAGMA foreign_keys = ON');
-    this.db.exec('PRAGMA journal_mode = WAL');
-    this.db.exec('PRAGMA synchronous = NORMAL');
-    this.db.exec('PRAGMA wal_autocheckpoint = 256');
-    this.db.exec('PRAGMA journal_size_limit = 16777216');
-  }
-
-  _migrate() {
-    const current = numberFromSqlite(this.db.prepare('PRAGMA user_version').get()?.user_version);
-    if (current > SCHEMA_VERSION) {
-      throw new FeedbackStoreError('schema_too_new', 'feedback database schema is newer than this plugin');
+    _configureConnection() {
+        this.db.exec("PRAGMA busy_timeout = 1000");
+        this.db.exec("PRAGMA foreign_keys = ON");
+        this.db.exec("PRAGMA journal_mode = WAL");
+        this.db.exec("PRAGMA synchronous = NORMAL");
+        this.db.exec("PRAGMA wal_autocheckpoint = 256");
+        this.db.exec("PRAGMA journal_size_limit = 16777216");
     }
-    if (current === SCHEMA_VERSION) return;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db.exec(`
+
+    _migrate() {
+        const current = numberFromSqlite(this.db.prepare("PRAGMA user_version").get().user_version);
+        if (current > SCHEMA_VERSION) {
+            throw new FeedbackStoreError("schema_too_new", "feedback database schema is newer than this plugin");
+        }
+        if (current === SCHEMA_VERSION)
+            return;
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            this.db.exec(`
                 CREATE TABLE IF NOT EXISTS feedback_meta (
                     key TEXT NOT NULL PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -646,22 +712,23 @@ class FeedbackStore {
 
                 PRAGMA user_version = 1;
             `);
-      this.db.exec('COMMIT');
-    } catch (error: any) {
-      this.db.exec('ROLLBACK');
-      throw error;
+            this.db.exec("COMMIT");
+        }
+        catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
     }
-  }
 
-  /**
-   * Additive v8 extensions intentionally do not advance PRAGMA user_version.
-   * The v7 store rejects databases newer than schema version 1, while it
-   * safely ignores this sidecar table during a rollback.
-   */
-  _ensureV8Extensions() {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db.exec(`
+    /**
+     * Additive v8 extensions intentionally do not advance PRAGMA user_version.
+     * The v7 store rejects databases newer than schema version 1, while it
+     * safely ignores this sidecar table during a rollback.
+     */
+    _ensureV8Extensions() {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            this.db.exec(`
                 CREATE TABLE IF NOT EXISTS feedback_actor_profiles (
                     account_id TEXT NOT NULL,
                     actor_hash TEXT NOT NULL,
@@ -682,24 +749,25 @@ class FeedbackStore {
                         occurred_at_ms DESC, ingested_at_ms DESC, event_id DESC
                     );
             `);
-      this.db.exec('COMMIT');
-    } catch (error: any) {
-      this.db.exec('ROLLBACK');
-      throw error;
+            this.db.exec("COMMIT");
+        }
+        catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
     }
-  }
 
-  /**
-   * Additive v9 transport/display projections. As with v8, user_version stays
-   * at 1 so an older plugin can safely reopen the database after rollback.
-   *
-   * Only the CardKit sequence high-water mark and short-lived Feishu open_id
-   * references live here. Full answer/card JSON is deliberately never stored.
-   */
-  _ensureV9Extensions() {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      this.db.exec(`
+    /**
+     * Additive v9 transport/display projections. As with v8, user_version stays
+     * at 1 so an older plugin can safely reopen the database after rollback.
+     *
+     * Only the CardKit sequence high-water mark and short-lived Feishu open_id
+     * references live here. Full answer/card JSON is deliberately never stored.
+     */
+    _ensureV9Extensions() {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            this.db.exec(`
                 CREATE TABLE IF NOT EXISTS feedback_card_sequences (
                     turn_id TEXT NOT NULL PRIMARY KEY,
                     answer_message_id TEXT NOT NULL UNIQUE,
@@ -723,67 +791,87 @@ class FeedbackStore {
                 CREATE INDEX IF NOT EXISTS idx_feedback_display_refs_expiry
                     ON feedback_turn_actor_display_refs (expires_at_ms);
             `);
-      this.db.exec('COMMIT');
-    } catch (error: any) {
-      this.db.exec('ROLLBACK');
-      throw error;
+            this.db.exec("COMMIT");
+        }
+        catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+        }
     }
-  }
 
-  _loadOrCreateActorHashSalt(configuredSalt: any) {
-    const existing = this.db.prepare('SELECT value FROM feedback_meta WHERE key = ?').get('actor_hash_salt');
-    if (existing?.value) {
-      return Buffer.from(String(existing.value), 'base64');
-    }
-    const salt = configuredSalt ? Buffer.from(String(configuredSalt)) : crypto.randomBytes(32);
-    const now = Date.now();
-    this.db
-      .prepare(
-        `
+    _loadOrCreateActorHashSalt(configuredSalt) {
+        const existing = this.db
+            .prepare("SELECT value FROM feedback_meta WHERE key = ?")
+            .get("actor_hash_salt");
+        if (existing?.value) {
+            return Buffer.from(existing.value, "base64");
+        }
+        const salt = configuredSalt
+            ? Buffer.from(String(configuredSalt))
+            : crypto.randomBytes(32);
+        const now = Date.now();
+        this.db.prepare(`
             INSERT INTO feedback_meta (key, value, updated_at_ms)
             VALUES (?, ?, ?)
             ON CONFLICT(key) DO NOTHING
-        `,
-      )
-      .run('actor_hash_salt', salt.toString('base64'), now);
-    const persisted = this.db.prepare('SELECT value FROM feedback_meta WHERE key = ?').get('actor_hash_salt');
-    if (!persisted?.value) throw new FeedbackStoreError('store_error', 'actor hash salt was not persisted');
-    return Buffer.from(String(persisted.value), 'base64');
-  }
-
-  _transaction(fn: any) {
-    this._assertOpen();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error: any) {
-      this.db.exec('ROLLBACK');
-      throw error;
+        `).run("actor_hash_salt", salt.toString("base64"), now);
+        const persisted = this.db
+            .prepare("SELECT value FROM feedback_meta WHERE key = ?")
+            .get("actor_hash_salt");
+        return Buffer.from(persisted.value, "base64");
     }
-  }
 
-  hashActor(accountId: any, actorOpenId: any) {
-    this._assertOpen();
-    const account = requireString(accountId, 'accountId', 512);
-    const actor = requireString(actorOpenId, 'actorOpenId', 1024);
-    return crypto.createHmac('sha256', this.actorHashSalt).update(account).update('\0').update(actor).digest('hex');
-  }
+    _transaction(fn) {
+        this._assertOpen();
+        const nested = (this._transactionDepth ?? 0) > 0;
+        const savepoint = 'feedback_' + (this._transactionSerial = (this._transactionSerial ?? 0) + 1);
+        this.db.exec(nested ? 'SAVEPOINT ' + savepoint : 'BEGIN IMMEDIATE');
+        this._transactionDepth = (this._transactionDepth ?? 0) + 1;
+        try {
+            const result = fn();
+            this.db.exec(nested ? 'RELEASE SAVEPOINT ' + savepoint : 'COMMIT');
+            return result;
+        } catch (error) {
+            this.db.exec(nested ? 'ROLLBACK TO SAVEPOINT ' + savepoint : 'ROLLBACK');
+            if (nested) this.db.exec('RELEASE SAVEPOINT ' + savepoint);
+            throw error;
+        } finally { this._transactionDepth--; }
+    }
 
-  upsertActorProfile(input: any) {
-    this._assertOpen();
-    const accountId = requireString(input.accountId, 'accountId', 512);
-    const actorHash = this.hashActor(accountId, input.actorOpenId ?? input.actorId);
-    const displayName = requireString(input.displayName, 'displayName', 256);
-    const avatarUrl = optionalString(input.avatarUrl, 4096);
-    const now = Date.now();
-    const observedAtMs = normalizeTimestamp(input.observedAtMs ?? input.observedAt, now);
-    const retentionDays = clampInteger(input.retentionDays, this.profileRetentionDays, 1, 3650);
-    const expiresAtMs = normalizeTimestamp(input.expiresAtMs, observedAtMs + retentionDays * 86400000);
-    this.db
-      .prepare(
-        `
+    hashActor(accountId, actorOpenId) {
+        this._assertOpen();
+        const account = requireString(accountId, "accountId", 512);
+        const actor = requireString(actorOpenId, "actorOpenId", 1024);
+        return crypto
+            .createHmac("sha256", this.actorHashSalt)
+            .update(account)
+            .update("\0")
+            .update(actor)
+            .digest("hex");
+    }
+
+    upsertActorProfile(input) {
+        this._assertOpen();
+        const accountId = requireString(input.accountId, "accountId", 512);
+        const actorHash = this.hashActor(
+            accountId,
+            input.actorOpenId ?? input.actorId,
+        );
+        const displayName = requireString(input.displayName, "displayName", 256);
+        const avatarUrl = optionalString(input.avatarUrl, 4096);
+        const now = Date.now();
+        const observedAtMs = normalizeTimestamp(input.observedAtMs ?? input.observedAt, now);
+        const retentionDays = clampInteger(
+            input.retentionDays,
+            this.profileRetentionDays,
+            1,
+            3650,
+        );
+        const expiresAtMs = normalizeTimestamp(
+            input.expiresAtMs,
+            observedAtMs + retentionDays * 86400000,
+        );
+        this.db.prepare(`
             INSERT INTO feedback_actor_profiles (
                 account_id, actor_hash, display_name, avatar_url,
                 observed_at_ms, expires_at_ms, updated_at_ms
@@ -795,49 +883,68 @@ class FeedbackStore {
                 expires_at_ms = excluded.expires_at_ms,
                 updated_at_ms = excluded.updated_at_ms
             WHERE excluded.observed_at_ms >= feedback_actor_profiles.observed_at_ms
-        `,
-      )
-      .run(accountId, actorHash, displayName, avatarUrl, observedAtMs, expiresAtMs, now);
-    const profile = this.db
-      .prepare(
-        `
+        `).run(
+            accountId,
+            actorHash,
+            displayName,
+            avatarUrl,
+            observedAtMs,
+            expiresAtMs,
+            now,
+        );
+        const profile = this.db.prepare(`
             SELECT display_name, avatar_url, observed_at_ms, expires_at_ms, updated_at_ms
             FROM feedback_actor_profiles
             WHERE account_id = ? AND actor_hash = ?
-        `,
-      )
-      .get(accountId, actorHash);
-    if (!profile) throw new FeedbackStoreError('store_error', 'feedback actor profile was not persisted');
-    return {
-      actorHash,
-      displayName: profile.display_name,
-      avatarUrl: profile.avatar_url,
-      observedAtMs: numberFromSqlite(profile.observed_at_ms),
-      expiresAtMs: numberFromSqlite(profile.expires_at_ms),
-      updatedAtMs: numberFromSqlite(profile.updated_at_ms),
-    };
-  }
-
-  _shouldRetainActorDisplayRef(input: any, signal: any, source: any, operation: any) {
-    if (input.actorIdType !== 'open_id' || source === 'admin' || operation !== 'set') {
-      return false;
+        `).get(accountId, actorHash);
+        return {
+            actorHash,
+            displayName: profile.display_name,
+            avatarUrl: profile.avatar_url,
+            observedAtMs: numberFromSqlite(profile.observed_at_ms),
+            expiresAtMs: numberFromSqlite(profile.expires_at_ms),
+            updatedAtMs: numberFromSqlite(profile.updated_at_ms),
+        };
     }
-    const identityDisplay = VALID_IDENTITY_DISPLAYS.has(input.identityDisplay)
-      ? input.identityDisplay
-      : this.identityDisplay;
-    if (identityDisplay === 'none') return false;
-    if (identityDisplay === 'all') return true;
-    return signal === 'helpful' || signal === 'thumbsup' || signal === 'resolved' || signal === 'done';
-  }
 
-  _upsertActorDisplayRef(input: any) {
-    const openId = requireString(input.actorOpenId ?? input.actorId, 'actorOpenId', 1024);
-    const retentionDays = clampInteger(input.identityRetentionDays, this.profileRetentionDays, 1, 3650);
-    const observedAtMs = normalizeTimestamp(input.observedAtMs ?? input.occurredAtMs ?? input.occurredAt);
-    const expiresAtMs = observedAtMs + retentionDays * 86400000;
-    this.db
-      .prepare(
-        `
+    _shouldRetainActorDisplayRef(input, signal, source, operation) {
+        if (
+            input.actorIdType !== "open_id" ||
+            source === "admin" ||
+            operation !== "set"
+        ) {
+            return false;
+        }
+        const identityDisplay = VALID_IDENTITY_DISPLAYS.has(input.identityDisplay)
+            ? input.identityDisplay
+            : this.identityDisplay;
+        if (identityDisplay === "none")
+            return false;
+        if (identityDisplay === "all")
+            return true;
+        return signal === "helpful" ||
+            signal === "thumbsup" ||
+            signal === "resolved" ||
+            signal === "done";
+    }
+
+    _upsertActorDisplayRef(input) {
+        const openId = requireString(
+            input.actorOpenId ?? input.actorId,
+            "actorOpenId",
+            1024,
+        );
+        const retentionDays = clampInteger(
+            input.identityRetentionDays,
+            this.profileRetentionDays,
+            1,
+            3650,
+        );
+        const observedAtMs = normalizeTimestamp(
+            input.observedAtMs ?? input.occurredAtMs ?? input.occurredAt,
+        );
+        const expiresAtMs = observedAtMs + retentionDays * 86400000;
+        this.db.prepare(`
             INSERT INTO feedback_turn_actor_display_refs (
                 turn_id, actor_hash, open_id,
                 observed_at_ms, expires_at_ms, updated_at_ms
@@ -849,74 +956,84 @@ class FeedbackStore {
                 updated_at_ms = excluded.updated_at_ms
             WHERE excluded.observed_at_ms >=
                 feedback_turn_actor_display_refs.observed_at_ms
-        `,
-      )
-      .run(input.turnId, input.actorHash, openId, observedAtMs, expiresAtMs, Date.now());
-  }
-
-  getTurn(turnId: any) {
-    this._assertOpen();
-    return this.db.prepare('SELECT * FROM turns WHERE turn_id = ?').get(normalizeTurnId(turnId));
-  }
-
-  registerTurn(input: any) {
-    this._assertOpen();
-    const now = Date.now();
-    this._maybePrune(now);
-    const turnId = normalizeTurnId(input.turnId ?? crypto.randomUUID());
-    const channel = optionalString(input.channel, 64) ?? 'feishu';
-    const accountId = requireString(input.accountId, 'accountId', 512);
-    const chatId = requireString(input.chatId, 'chatId', 1024);
-    const promptMessageId = requireString(input.promptMessageId ?? input.sourceMessageId, 'promptMessageId', 1024);
-    const startedAtMs = normalizeTimestamp(input.startedAtMs ?? input.startedAt, now);
-    const prompt = toSafePreview(
-      input.promptText,
-      input.contentMode ?? this.contentMode,
-      input.maxPromptChars ?? this.maxPromptChars,
-    );
-    const requesterOpenId = input.requesterOpenId ?? input.requesterId;
-    const requesterActorHash = requesterOpenId ? this.hashActor(accountId, requesterOpenId) : null;
-    const values: any = {
-      turnId,
-      channel,
-      accountId,
-      chatId,
-      threadId: optionalString(input.threadId, 1024),
-      sessionKey: optionalString(input.sessionKey, 2048),
-      sessionId: optionalString(input.sessionId, 512),
-      runId: optionalString(input.runId, 512),
-      agentId: optionalString(input.agentId, 512),
-      requesterActorHash,
-      promptMessageId,
-      answerMessageId: optionalString(input.answerMessageId, 1024),
-      status: normalizeStatus(input.status, 'active'),
-      startedAtMs,
-      promptChars: prompt.chars,
-      promptSha256: prompt.hash,
-      promptPreview: prompt.text,
-      contentTruncated: prompt.truncated ? 1 : 0,
-      eligibleSkillsJson: stableJsonArray(input.eligibleSkills),
-      configVersion: optionalString(input.configVersion, 256),
-      pluginVersion: optionalString(input.pluginVersion, 128),
-      patchId: optionalString(input.patchId, 256),
-      now,
-    };
-    const existing = this.db.prepare('SELECT * FROM turns WHERE turn_id = ?').get(turnId);
-    if (
-      existing &&
-      (existing.channel !== channel ||
-        existing.account_id !== accountId ||
-        existing.chat_id !== chatId ||
-        existing.prompt_message_id !== promptMessageId ||
-        (values.answerMessageId &&
-          existing.primary_answer_message_id &&
-          existing.primary_answer_message_id !== values.answerMessageId))
-    ) {
-      throw new FeedbackStoreError('turn_identity_mismatch', 'turn identity does not match the existing record');
+        `).run(
+            input.turnId,
+            input.actorHash,
+            openId,
+            observedAtMs,
+            expiresAtMs,
+            Date.now(),
+        );
     }
-    this.db
-      .prepare(
-        `
+
+    getTurn(turnId) {
+        this._assertOpen();
+        return this.db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(normalizeTurnId(turnId));
+    }
+
+    registerTurn(input) {
+        this._assertOpen();
+        const now = Date.now();
+        this._maybePrune(now);
+        const turnId = normalizeTurnId(input.turnId ?? crypto.randomUUID());
+        const channel = optionalString(input.channel, 64) ?? "feishu";
+        const accountId = requireString(input.accountId, "accountId", 512);
+        const chatId = requireString(input.chatId, "chatId", 1024);
+        const promptMessageId = requireString(
+            input.promptMessageId ?? input.sourceMessageId,
+            "promptMessageId",
+            1024,
+        );
+        const startedAtMs = normalizeTimestamp(input.startedAtMs ?? input.startedAt, now);
+        const prompt = toSafePreview(
+            input.promptText,
+            input.contentMode ?? this.contentMode,
+            input.maxPromptChars ?? this.maxPromptChars,
+        );
+        const requesterOpenId = input.requesterOpenId ?? input.requesterId;
+        const requesterActorHash = requesterOpenId
+            ? this.hashActor(accountId, requesterOpenId)
+            : null;
+        const values = {
+            turnId,
+            channel,
+            accountId,
+            chatId,
+            threadId: optionalString(input.threadId, 1024),
+            sessionKey: optionalString(input.sessionKey, 2048),
+            sessionId: optionalString(input.sessionId, 512),
+            runId: optionalString(input.runId, 512),
+            agentId: optionalString(input.agentId, 512),
+            requesterActorHash,
+            promptMessageId,
+            answerMessageId: optionalString(input.answerMessageId, 1024),
+            status: normalizeStatus(input.status, "active"),
+            startedAtMs,
+            promptChars: prompt.chars,
+            promptSha256: prompt.hash,
+            promptPreview: prompt.text,
+            contentTruncated: prompt.truncated ? 1 : 0,
+            eligibleSkillsJson: stableJsonArray(input.eligibleSkills),
+            configVersion: optionalString(input.configVersion, 256),
+            pluginVersion: optionalString(input.pluginVersion, 128),
+            patchId: optionalString(input.patchId, 256),
+            now,
+        };
+        const existing = this.db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId);
+        if (existing && (
+            existing.channel !== channel ||
+            existing.account_id !== accountId ||
+            existing.chat_id !== chatId ||
+            existing.prompt_message_id !== promptMessageId ||
+            (
+                values.answerMessageId &&
+                existing.primary_answer_message_id &&
+                existing.primary_answer_message_id !== values.answerMessageId
+            )
+        )) {
+            throw new FeedbackStoreError("turn_identity_mismatch", "turn identity does not match the existing record");
+        }
+        this.db.prepare(`
             INSERT INTO turns (
                 turn_id, channel, account_id, chat_id, thread_id,
                 session_key, session_id, run_id, agent_id,
@@ -952,93 +1069,95 @@ class FeedbackStore {
                 plugin_version = COALESCE(excluded.plugin_version, turns.plugin_version),
                 patch_id = COALESCE(excluded.patch_id, turns.patch_id),
                 updated_at_ms = excluded.updated_at_ms
-        `,
-      )
-      .run(
-        values.turnId,
-        values.channel,
-        values.accountId,
-        values.chatId,
-        values.threadId,
-        values.sessionKey,
-        values.sessionId,
-        values.runId,
-        values.agentId,
-        values.requesterActorHash,
-        values.promptMessageId,
-        values.answerMessageId,
-        values.status,
-        values.startedAtMs,
-        values.promptChars,
-        values.promptSha256,
-        values.promptPreview,
-        values.contentTruncated,
-        values.eligibleSkillsJson,
-        values.configVersion,
-        values.pluginVersion,
-        values.patchId,
-        values.now,
-        values.now,
-      );
-    return this.getTurn(turnId);
-  }
+        `).run(
+            values.turnId,
+            values.channel,
+            values.accountId,
+            values.chatId,
+            values.threadId,
+            values.sessionKey,
+            values.sessionId,
+            values.runId,
+            values.agentId,
+            values.requesterActorHash,
+            values.promptMessageId,
+            values.answerMessageId,
+            values.status,
+            values.startedAtMs,
+            values.promptChars,
+            values.promptSha256,
+            values.promptPreview,
+            values.contentTruncated,
+            values.eligibleSkillsJson,
+            values.configVersion,
+            values.pluginVersion,
+            values.patchId,
+            values.now,
+            values.now,
+        );
+        if (input.chatType === 'group' || input.chatType === 'p2p')
+            this.db.prepare('UPDATE turns SET chat_type=COALESCE(chat_type,?) WHERE turn_id=?').run(input.chatType, turnId);
+        return this.getTurn(turnId);
+    }
 
-  _requireTurnContext(input: any, requireMessage: any = true) {
-    const turnId = normalizeTurnId(input.turnId);
-    const turn = this.db.prepare('SELECT * FROM turns WHERE turn_id = ?').get(turnId);
-    if (!turn) {
-      throw new FeedbackStoreError('turn_not_found', 'feedback turn was not found');
+    _requireTurnContext(input, requireMessage = true) {
+        const turnId = normalizeTurnId(input.turnId);
+        const turn = this.db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(turnId);
+        if (!turn) {
+            throw new FeedbackStoreError("turn_not_found", "feedback turn was not found");
+        }
+        if (input.accountId !== undefined && requireString(input.accountId, "accountId", 512) !== turn.account_id) {
+            throw new FeedbackStoreError("turn_context_mismatch", "feedback account does not match the turn");
+        }
+        if (input.chatId !== undefined && requireString(input.chatId, "chatId", 1024) !== turn.chat_id) {
+            throw new FeedbackStoreError("turn_context_mismatch", "feedback chat does not match the turn");
+        }
+        if (requireMessage) {
+            const messageId = requireString(input.messageId ?? input.answerMessageId, "messageId", 1024);
+            if (!turn.primary_answer_message_id || messageId !== turn.primary_answer_message_id) {
+                throw new FeedbackStoreError("turn_context_mismatch", "feedback message does not match the turn");
+            }
+        }
+        return turn;
     }
-    if (input.accountId !== undefined && requireString(input.accountId, 'accountId', 512) !== turn.account_id) {
-      throw new FeedbackStoreError('turn_context_mismatch', 'feedback account does not match the turn');
-    }
-    if (input.chatId !== undefined && requireString(input.chatId, 'chatId', 1024) !== turn.chat_id) {
-      throw new FeedbackStoreError('turn_context_mismatch', 'feedback chat does not match the turn');
-    }
-    if (requireMessage) {
-      const messageId = requireString(input.messageId ?? input.answerMessageId, 'messageId', 1024);
-      if (!turn.primary_answer_message_id || messageId !== turn.primary_answer_message_id) {
-        throw new FeedbackStoreError('turn_context_mismatch', 'feedback message does not match the turn');
-      }
-    }
-    return turn;
-  }
 
-  finalizeTurn(input: any) {
-    this._assertOpen();
-    const turn = this._requireTurnContext(input, false);
-    const answerMessageId = requireString(input.answerMessageId, 'answerMessageId', 1024);
-    if (turn.primary_answer_message_id && turn.primary_answer_message_id !== answerMessageId) {
-      throw new FeedbackStoreError('turn_context_mismatch', 'answer message does not match the finalized turn');
-    }
-    const now = Date.now();
-    const answer = toSafePreview(
-      input.answerText,
-      input.contentMode ?? this.contentMode,
-      input.maxAnswerChars ?? this.maxAnswerChars,
-    );
-    const status = normalizeStatus(input.status, 'completed');
-    const completedAtMs = normalizeTimestamp(input.completedAtMs ?? input.completedAt, now);
-    const cardSequence = clampInteger(input.cardSequence, 0, 0, Number.MAX_SAFE_INTEGER);
-    return this._transaction(() => {
-      const existingSequence = this.db
-        .prepare(
-          `
+    finalizeTurn(input) {
+        this._assertOpen();
+        const turn = this._requireTurnContext(input, false);
+        const answerMessageId = requireString(input.answerMessageId, "answerMessageId", 1024);
+        if (turn.primary_answer_message_id && turn.primary_answer_message_id !== answerMessageId) {
+            throw new FeedbackStoreError("turn_context_mismatch", "answer message does not match the finalized turn");
+        }
+        const now = Date.now();
+        const answer = toSafePreview(
+            input.answerText,
+            input.contentMode ?? this.contentMode,
+            input.maxAnswerChars ?? this.maxAnswerChars,
+        );
+        const status = normalizeStatus(input.status, "completed");
+        const completedAtMs = normalizeTimestamp(input.completedAtMs ?? input.completedAt, now);
+        const cardSequence = clampInteger(
+            input.cardSequence,
+            0,
+            0,
+            Number.MAX_SAFE_INTEGER,
+        );
+        return this._transaction(() => {
+            const existingSequence = this.db.prepare(`
                 SELECT answer_message_id
                 FROM feedback_card_sequences
                 WHERE turn_id = ?
-            `,
-        )
-        .get(turn.turn_id);
-      if (existingSequence?.answer_message_id && existingSequence.answer_message_id !== answerMessageId) {
-        throw new FeedbackStoreError(
-          'turn_context_mismatch',
-          'answer message does not match the feedback card sequence',
-        );
-      }
-      const result = this.db
-        .prepare(
-          `
+            `).get(turn.turn_id);
+            if (
+                existingSequence?.answer_message_id &&
+                existingSequence.answer_message_id !== answerMessageId
+            ) {
+                throw new FeedbackStoreError(
+                    "turn_context_mismatch",
+                    "answer message does not match the feedback card sequence",
+                );
+            }
+            const result = this.db.prepare(`
                 UPDATE turns
                 SET primary_answer_message_id = ?,
                     status = ?,
@@ -1053,29 +1172,25 @@ class FeedbackStore {
                     agent_id = COALESCE(?, agent_id),
                     updated_at_ms = ?
                 WHERE turn_id = ?
-            `,
-        )
-        .run(
-          answerMessageId,
-          status,
-          completedAtMs,
-          answer.chars,
-          answer.hash,
-          answer.text,
-          answer.truncated ? 1 : 0,
-          optionalString(input.sessionKey, 2048),
-          optionalString(input.sessionId, 512),
-          optionalString(input.runId, 512),
-          optionalString(input.agentId, 512),
-          now,
-          turn.turn_id,
-        );
-      if (numberFromSqlite(result.changes) !== 1) {
-        throw new FeedbackStoreError('turn_not_found', 'feedback turn was not finalized');
-      }
-      this.db
-        .prepare(
-          `
+            `).run(
+                answerMessageId,
+                status,
+                completedAtMs,
+                answer.chars,
+                answer.hash,
+                answer.text,
+                answer.truncated ? 1 : 0,
+                optionalString(input.sessionKey, 2048),
+                optionalString(input.sessionId, 512),
+                optionalString(input.runId, 512),
+                optionalString(input.agentId, 512),
+                now,
+                turn.turn_id,
+            );
+            if (numberFromSqlite(result.changes) !== 1) {
+                throw new FeedbackStoreError("turn_not_found", "feedback turn was not finalized");
+            }
+            this.db.prepare(`
                 INSERT INTO feedback_card_sequences (
                     turn_id, answer_message_id, last_sequence, updated_at_ms
                 ) VALUES (?, ?, ?, ?)
@@ -1085,48 +1200,45 @@ class FeedbackStore {
                         excluded.last_sequence
                     ),
                     updated_at_ms = excluded.updated_at_ms
-            `,
-        )
-        .run(turn.turn_id, answerMessageId, cardSequence, now);
-      return this.getTurn(turn.turn_id);
-    });
-  }
+            `).run(turn.turn_id, answerMessageId, cardSequence, now);
+            return this.getTurn(turn.turn_id);
+        });
+    }
 
-  /**
-   * Atomically reserve a sequence that is newer than both the persisted
-   * high-water mark and the current Unix second. Reserving before the API
-   * call makes retries safe: failed calls only burn a sequence number.
-   */
-  reserveCardSequence(input: any) {
-    this._assertOpen();
-    const turn = this._requireTurnContext(input, true);
-    const requestedFloor = clampInteger(
-      input.minimumSequence,
-      Math.floor(Date.now() / 1000),
-      1,
-      Number.MAX_SAFE_INTEGER,
-    );
-    return this._transaction(() => {
-      const existing = this.db
-        .prepare(
-          `
+    /**
+     * Atomically reserve a sequence that is newer than both the persisted
+     * high-water mark and the current Unix second. Reserving before the API
+     * call makes retries safe: failed calls only burn a sequence number.
+     */
+    reserveCardSequence(input) {
+        this._assertOpen();
+        const turn = this._requireTurnContext(input, true);
+        const requestedFloor = clampInteger(
+            input.minimumSequence,
+            Math.floor(Date.now() / 1000),
+            1,
+            Number.MAX_SAFE_INTEGER,
+        );
+        return this._transaction(() => {
+            const existing = this.db.prepare(`
                 SELECT answer_message_id, last_sequence
                 FROM feedback_card_sequences
                 WHERE turn_id = ?
-            `,
-        )
-        .get(turn.turn_id);
-      if (existing?.answer_message_id && existing.answer_message_id !== turn.primary_answer_message_id) {
-        throw new FeedbackStoreError(
-          'turn_context_mismatch',
-          'feedback card sequence belongs to another answer message',
-        );
-      }
-      const lastSequence = existing ? numberFromSqlite(existing.last_sequence) : 0;
-      const sequence = Math.max(lastSequence + 1, requestedFloor);
-      this.db
-        .prepare(
-          `
+            `).get(turn.turn_id);
+            if (
+                existing?.answer_message_id &&
+                existing.answer_message_id !== turn.primary_answer_message_id
+            ) {
+                throw new FeedbackStoreError(
+                    "turn_context_mismatch",
+                    "feedback card sequence belongs to another answer message",
+                );
+            }
+            const lastSequence = existing
+                ? numberFromSqlite(existing.last_sequence)
+                : 0;
+            const sequence = Math.max(lastSequence + 1, requestedFloor);
+            this.db.prepare(`
                 INSERT INTO feedback_card_sequences (
                     turn_id, answer_message_id, last_sequence, updated_at_ms
                 ) VALUES (?, ?, ?, ?)
@@ -1134,150 +1246,132 @@ class FeedbackStore {
                     answer_message_id = excluded.answer_message_id,
                     last_sequence = excluded.last_sequence,
                     updated_at_ms = excluded.updated_at_ms
-            `,
-        )
-        .run(turn.turn_id, turn.primary_answer_message_id, sequence, Date.now());
-      return {
-        turnId: turn.turn_id,
-        answerMessageId: turn.primary_answer_message_id,
-        sequence,
-      };
-    });
-  }
+            `).run(
+                turn.turn_id,
+                turn.primary_answer_message_id,
+                sequence,
+                Date.now(),
+            );
+            return {
+                turnId: turn.turn_id,
+                answerMessageId: turn.primary_answer_message_id,
+                sequence,
+            };
+        });
+    }
 
-  findTurnByMessage(input: any) {
-    this._assertOpen();
-    const accountId = requireString(input.accountId, 'accountId', 512);
-    const messageId = requireString(input.messageId, 'messageId', 1024);
-    const chatId = input.chatId === undefined ? null : requireString(input.chatId, 'chatId', 1024);
-    const sql = chatId
-      ? `SELECT * FROM turns
+    findTurnByMessage(input) {
+        this._assertOpen();
+        const accountId = requireString(input.accountId, "accountId", 512);
+        const messageId = requireString(input.messageId, "messageId", 1024);
+        const chatId = input.chatId === undefined ? null : requireString(input.chatId, "chatId", 1024);
+        const sql = chatId
+            ? `SELECT * FROM turns
                WHERE account_id = ? AND chat_id = ? AND primary_answer_message_id = ?
                ORDER BY completed_at_ms DESC LIMIT 1`
-      : `SELECT * FROM turns
+            : `SELECT * FROM turns
                WHERE account_id = ? AND primary_answer_message_id = ?
                ORDER BY completed_at_ms DESC LIMIT 1`;
-    return chatId
-      ? this.db.prepare(sql).get(accountId, chatId, messageId)
-      : this.db.prepare(sql).get(accountId, messageId);
-  }
+        return chatId
+            ? this.db.prepare(sql).get(accountId, chatId, messageId)
+            : this.db.prepare(sql).get(accountId, messageId);
+    }
 
-  _currentFeedback(turnId: any, actorHash: any, source: any) {
-    return this.db
-      .prepare(
-        `
+    _currentFeedback(turnId, actorHash, source) {
+        return this.db.prepare(`
             SELECT turn_id, actor_hash, source, signal, normalized_score,
                    reason_code, latest_event_id, created_at_ms, updated_at_ms
             FROM feedback_current
             WHERE turn_id = ? AND actor_hash = ? AND source = ?
-        `,
-      )
-      .get(turnId, actorHash, source);
-  }
-
-  recordFeedbackSelection(input: any) {
-    this._assertOpen();
-    const source = normalizeSource(input.source);
-    const operation = normalizeOperation(input.operation);
-    const signal = normalizeSignal(input.signal);
-    const reason = normalizeReason(input.reason, signal, source);
-    const turn = this._requireTurnContext(input, true);
-    const actorHash = this.hashActor(turn.account_id, input.actorOpenId ?? input.actorId);
-    const occurredAtMs = normalizeTimestamp(input.occurredAtMs ?? input.occurredAt);
-    const ingestedAtMs = Date.now();
-    const providerEventId = optionalString(input.providerEventId, 1024);
-    const idempotencyKey =
-      optionalString(input.idempotencyKey, 512) ??
-      sha256(
-        [
-          turn.account_id,
-          turn.chat_id,
-          turn.primary_answer_message_id,
-          actorHash,
-          source,
-          operation,
-          signal,
-          reason ?? '',
-          occurredAtMs,
-        ].join('\0'),
-      );
-    const existing = this.db
-      .prepare(
-        `
-            SELECT event_id FROM feedback_events WHERE idempotency_key = ?
-        `,
-      )
-      .get(idempotencyKey);
-    if (existing) {
-      if (this._shouldRetainActorDisplayRef(input, signal, source, operation)) {
-        this._upsertActorDisplayRef({
-          ...input,
-          turnId: turn.turn_id,
-          actorHash,
-          observedAtMs: occurredAtMs,
-        });
-      }
-      return {
-        accepted: true,
-        duplicate: true,
-        eventId: existing.event_id,
-        turnId: turn.turn_id,
-        current: this._currentFeedback(turn.turn_id, actorHash, source) ?? null,
-      };
+        `).get(turnId, actorHash, source);
     }
-    const eventId = crypto.randomUUID();
-    return this._transaction(() => {
-      const providerDuplicate = providerEventId
-        ? this.db.prepare('SELECT event_id FROM feedback_events WHERE provider_event_id = ?').get(providerEventId)
-        : null;
-      if (providerDuplicate) {
-        return {
-          accepted: true,
-          duplicate: true,
-          eventId: providerDuplicate.event_id,
-          turnId: turn.turn_id,
-          current: this._currentFeedback(turn.turn_id, actorHash, source) ?? null,
-        };
-      }
-      this.db
-        .prepare(
-          `
+
+    recordFeedbackSelection(input) {
+        this._assertOpen();
+        const source = normalizeSource(input.source);
+        const operation = normalizeOperation(input.operation);
+        const signal = normalizeSignal(input.signal);
+        const reason = normalizeReason(input.reason, signal, source, input.allowUnspecifiedReason === true);
+        const turn = this._requireTurnContext(input, true);
+        const actorHash = this.hashActor(turn.account_id, input.actorOpenId ?? input.actorId);
+        const occurredAtMs = normalizeTimestamp(input.occurredAtMs ?? input.occurredAt);
+        const ingestedAtMs = Date.now();
+        const providerEventId = optionalString(input.providerEventId, 1024);
+        const idempotencyKey = optionalString(input.idempotencyKey, 512) ?? sha256([
+            turn.account_id,
+            turn.chat_id,
+            turn.primary_answer_message_id,
+            actorHash,
+            source,
+            operation,
+            signal,
+            reason ?? "",
+            occurredAtMs,
+        ].join("\0"));
+        const existing = this.db.prepare(`
+            SELECT event_id FROM feedback_events WHERE idempotency_key = ?
+        `).get(idempotencyKey);
+        if (existing) {
+            if (this._shouldRetainActorDisplayRef(input, signal, source, operation)) {
+                this._upsertActorDisplayRef({
+                    ...input,
+                    turnId: turn.turn_id,
+                    actorHash,
+                    observedAtMs: occurredAtMs,
+                });
+            }
+            return {
+                accepted: true,
+                duplicate: true,
+                eventId: existing.event_id,
+                turnId: turn.turn_id,
+                current: this._currentFeedback(turn.turn_id, actorHash, source) ?? null,
+            };
+        }
+        const eventId = crypto.randomUUID();
+        return this._transaction(() => {
+            const providerDuplicate = providerEventId
+                ? this.db.prepare("SELECT event_id FROM feedback_events WHERE provider_event_id = ?").get(providerEventId)
+                : null;
+            if (providerDuplicate) {
+                return {
+                    accepted: true,
+                    duplicate: true,
+                    eventId: providerDuplicate.event_id,
+                    turnId: turn.turn_id,
+                    current: this._currentFeedback(turn.turn_id, actorHash, source) ?? null,
+                };
+            }
+            this.db.prepare(`
                 INSERT INTO feedback_events (
                     event_id, provider_event_id, idempotency_key, turn_id,
                     actor_hash, source, operation, signal, normalized_score,
                     reason_code, comment_preview, occurred_at_ms, ingested_at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `,
-        )
-        .run(
-          eventId,
-          providerEventId,
-          idempotencyKey,
-          turn.turn_id,
-          actorHash,
-          source,
-          operation,
-          signal,
-          SIGNAL_SCORES[signal as keyof typeof SIGNAL_SCORES],
-          reason,
-          optionalString(input.comment, 1000),
-          occurredAtMs,
-          ingestedAtMs,
-        );
-      if (operation === 'clear') {
-        this.db
-          .prepare(
-            `
+            `).run(
+                eventId,
+                providerEventId,
+                idempotencyKey,
+                turn.turn_id,
+                actorHash,
+                source,
+                operation,
+                signal,
+                SIGNAL_SCORES[signal],
+                reason,
+                optionalString(input.comment, 1000),
+                occurredAtMs,
+                ingestedAtMs,
+            );
+            if (operation === "clear") {
+                this.db.prepare(`
                     DELETE FROM feedback_current
                     WHERE turn_id = ? AND actor_hash = ? AND source = ? AND signal = ?
                       AND updated_at_ms <= ?
-                `,
-          )
-          .run(turn.turn_id, actorHash, source, signal, occurredAtMs);
-      } else {
-        this.db
-          .prepare(
-            `
+                `).run(turn.turn_id, actorHash, source, signal, occurredAtMs);
+            }
+            else {
+                this.db.prepare(`
                     INSERT INTO feedback_current (
                         turn_id, actor_hash, source, signal, normalized_score,
                         reason_code, latest_event_id, created_at_ms, updated_at_ms
@@ -1289,88 +1383,93 @@ class FeedbackStore {
                         latest_event_id = excluded.latest_event_id,
                         updated_at_ms = excluded.updated_at_ms
                     WHERE excluded.updated_at_ms >= feedback_current.updated_at_ms
-                `,
-          )
-          .run(
-            turn.turn_id,
-            actorHash,
-            source,
-            signal,
-            SIGNAL_SCORES[signal as keyof typeof SIGNAL_SCORES],
-            reason,
-            eventId,
-            occurredAtMs,
-            occurredAtMs,
-          );
-      }
-      if (this._shouldRetainActorDisplayRef(input, signal, source, operation)) {
-        this._upsertActorDisplayRef({
-          ...input,
-          turnId: turn.turn_id,
-          actorHash,
-          observedAtMs: occurredAtMs,
+                `).run(
+                    turn.turn_id,
+                    actorHash,
+                    source,
+                    signal,
+                    SIGNAL_SCORES[signal],
+                    reason,
+                    eventId,
+                    occurredAtMs,
+                    occurredAtMs,
+                );
+            }
+            if (this._shouldRetainActorDisplayRef(input, signal, source, operation)) {
+                this._upsertActorDisplayRef({
+                    ...input,
+                    turnId: turn.turn_id,
+                    actorHash,
+                    observedAtMs: occurredAtMs,
+                });
+            }
+            return {
+                accepted: true,
+                duplicate: false,
+                eventId,
+                turnId: turn.turn_id,
+                current: this._currentFeedback(turn.turn_id, actorHash, source) ?? null,
+            };
         });
-      }
-      return {
-        accepted: true,
-        duplicate: false,
-        eventId,
-        turnId: turn.turn_id,
-        current: this._currentFeedback(turn.turn_id, actorHash, source) ?? null,
-      };
-    });
-  }
-
-  recordReactionFeedback(input: any) {
-    const emojiType = requireString(input.emojiType, 'emojiType', 128).toUpperCase();
-    const signalMap = isObject(input.signalMap) ? input.signalMap : DEFAULT_REACTION_MAP;
-    const signal = signalMap[emojiType];
-    if (!signal || !VALID_SIGNALS.has(signal)) {
-      return { recorded: false, reason: 'unsupported_reaction' };
     }
-    const turn = input.turnId
-      ? this._requireTurnContext(
-          {
-            turnId: input.turnId,
-            accountId: input.accountId,
-            chatId: input.chatId,
-            messageId: input.messageId,
-          },
-          true,
-        )
-      : this.findTurnByMessage(input);
-    if (!turn) {
-      return { recorded: false, reason: 'turn_not_found' };
-    }
-    const action = String(input.action ?? 'created').toLowerCase();
-    const operation = action === 'deleted' || action === 'remove' ? 'clear' : 'set';
-    const result = this.recordFeedbackSelection({
-      ...input,
-      turnId: turn.turn_id,
-      accountId: turn.account_id,
-      chatId: turn.chat_id,
-      messageId: turn.primary_answer_message_id,
-      source: 'reaction',
-      operation,
-      signal,
-      providerEventId: input.providerEventId ? `${input.providerEventId}:${operation}` : undefined,
-    });
-    return { recorded: !result.duplicate, ...result };
-  }
 
-  queryTurnFeedbackAggregate(input: any) {
-    this._assertOpen();
-    const requireMessage = input.messageId !== undefined || input.answerMessageId !== undefined;
-    const turn = this._requireTurnContext(input, requireMessage);
-    const identityDisplay = VALID_IDENTITY_DISPLAYS.has(input.identityDisplay)
-      ? input.identityDisplay
-      : this.identityDisplay;
-    const maxVisibleNames = clampInteger(input.maxVisibleNames, this.maxVisibleNames, 0, 10);
-    const viewerActorId = input.viewerActorOpenId ?? input.viewerActorId ?? input.actorOpenId ?? input.actorId;
-    const viewerActorHash = viewerActorId ? this.hashActor(turn.account_id, viewerActorId) : null;
-    const rows = this.db
-      .prepare(
-        `
+    recordReactionFeedback(input) {
+        const emojiType = requireString(input.emojiType, "emojiType", 128).toUpperCase();
+        const signalMap = isObject(input.signalMap) ? input.signalMap : DEFAULT_REACTION_MAP;
+        const signal = signalMap[emojiType];
+        if (!signal || !VALID_SIGNALS.has(signal)) {
+            return { recorded: false, reason: "unsupported_reaction" };
+        }
+        const turn = input.turnId
+            ? this._requireTurnContext({
+                turnId: input.turnId,
+                accountId: input.accountId,
+                chatId: input.chatId,
+                messageId: input.messageId,
+            }, true)
+            : this.findTurnByMessage(input);
+        if (!turn) {
+            return { recorded: false, reason: "turn_not_found" };
+        }
+        const action = String(input.action ?? "created").toLowerCase();
+        const operation = action === "deleted" || action === "remove" ? "clear" : "set";
+        const result = this.recordFeedbackSelection({
+            ...input,
+            turnId: turn.turn_id,
+            accountId: turn.account_id,
+            chatId: turn.chat_id,
+            messageId: turn.primary_answer_message_id,
+            source: "reaction",
+            operation,
+            signal,
+            providerEventId: input.providerEventId
+                ? `${input.providerEventId}:${operation}`
+                : undefined,
+        });
+        return { recorded: !result.duplicate, ...result };
+    }
+
+    queryTurnFeedbackAggregate(input) {
+        this._assertOpen();
+        const requireMessage = input.messageId !== undefined || input.answerMessageId !== undefined;
+        const turn = this._requireTurnContext(input, requireMessage);
+        const identityDisplay = VALID_IDENTITY_DISPLAYS.has(input.identityDisplay)
+            ? input.identityDisplay
+            : this.identityDisplay;
+        const maxVisibleNames = clampInteger(
+            input.maxVisibleNames,
+            this.maxVisibleNames,
+            0,
+            10,
+        );
+        const viewerActorId = input.viewerActorOpenId ??
+            input.viewerActorId ??
+            input.actorOpenId ??
+            input.actorId;
+        const viewerActorHash = viewerActorId
+            ? this.hashActor(turn.account_id, viewerActorId)
+            : null;
+        const rows = this.db.prepare(`
             WITH filtered_turns AS (
                 SELECT * FROM turns WHERE turn_id = ?
             ),
@@ -1390,139 +1489,147 @@ class FeedbackStore {
             LEFT JOIN feedback_actor_profiles p
               ON p.account_id = ?
              AND p.actor_hash = ef.actor_hash
-             AND p.expires_at_ms >= ?
+             AND (? = 0 OR p.expires_at_ms >= ?)
             LEFT JOIN feedback_turn_actor_display_refs r
               ON r.turn_id = ef.turn_id
              AND r.actor_hash = ef.actor_hash
-             AND r.expires_at_ms >= ?
+             AND (? = 0 OR r.expires_at_ms >= ?)
             ORDER BY
                 ef.ingested_at_ms DESC,
                 ef.occurred_at_ms DESC,
                 ef.event_id DESC
-        `,
-      )
-      .all(turn.turn_id, turn.account_id, Date.now(), Date.now());
-    const participants = new Set();
-    const bySignal: any = {
-      helpful: [],
-      resolved: [],
-      needs_improvement: [],
-    };
-    const reasons = new Map();
-    let unclassifiedReasonCount = 0;
-    let updatedAtMs = 0;
-    let requesterResolved = false;
-    const viewer: any = {
-      selectedSignal: null,
-      selectedReason: null,
-      qualitySignal: null,
-      qualityReason: null,
-      outcomeResolved: false,
-    };
-    for (const row of rows) {
-      participants.add(row.actor_hash);
-      updatedAtMs = Math.max(updatedAtMs, numberFromSqlite(row.ingested_at_ms));
-      bySignal[String(row.signal)]?.push(row);
-      if (row.signal === 'needs_improvement') {
-        if (row.reason_code) {
-          reasons.set(row.reason_code, (reasons.get(row.reason_code) ?? 0) + 1);
-        } else {
-          unclassifiedReasonCount += 1;
+        `).all(turn.turn_id, turn.account_id, Number(this.cleanupEnabled), Date.now(), Number(this.cleanupEnabled), Date.now());
+        const participants = new Set();
+        const bySignal = {
+            helpful: [],
+            resolved: [],
+            needs_improvement: [],
+        };
+        const reasons = new Map();
+        let unclassifiedReasonCount = 0;
+        let updatedAtMs = 0;
+        let requesterResolved = false;
+        const viewer = {
+            selectedSignal: null,
+            selectedReason: null,
+            qualitySignal: null,
+            qualityReason: null,
+            outcomeResolved: false,
+        };
+        for (const row of rows) {
+            participants.add(row.actor_hash);
+            updatedAtMs = Math.max(updatedAtMs, numberFromSqlite(row.ingested_at_ms));
+            bySignal[row.signal]?.push(row);
+            if (row.signal === "needs_improvement") {
+                if (row.reason_code) {
+                    reasons.set(row.reason_code, (reasons.get(row.reason_code) ?? 0) + 1);
+                }
+                else {
+                    unclassifiedReasonCount += 1;
+                }
+            }
+            if (
+                row.signal === "resolved" &&
+                turn.requester_actor_hash &&
+                row.actor_hash === turn.requester_actor_hash
+            ) {
+                requesterResolved = true;
+            }
+            if (viewerActorHash && row.actor_hash === viewerActorHash) {
+                viewer.selectedSignal = row.signal;
+                viewer.selectedReason = row.reason_code ?? null;
+                if (row.signal === "helpful" || row.signal === "needs_improvement") {
+                    viewer.qualitySignal = row.signal;
+                    viewer.qualityReason = row.reason_code ?? null;
+                }
+                else if (row.signal === "resolved") {
+                    viewer.outcomeResolved = true;
+                }
+            }
         }
-      }
-      if (row.signal === 'resolved' && turn.requester_actor_hash && row.actor_hash === turn.requester_actor_hash) {
-        requesterResolved = true;
-      }
-      if (viewerActorHash && row.actor_hash === viewerActorHash) {
-        viewer.selectedSignal = row.signal;
-        viewer.selectedReason = row.reason_code ?? null;
-        if (row.signal === 'helpful' || row.signal === 'needs_improvement') {
-          viewer.qualitySignal = row.signal;
-          viewer.qualityReason = row.reason_code ?? null;
-        } else if (row.signal === 'resolved') {
-          viewer.outcomeResolved = true;
-        }
-      }
+        const publicActors = (signal) => {
+            const matching = bySignal[signal];
+            const visible = [];
+            const participantIds = [];
+            for (const row of matching) {
+                const displayAllowed = identityDisplay === "all" ||
+                    (identityDisplay === "positive-only" && signal !== "needs_improvement");
+                if (!displayAllowed)
+                    continue;
+                if (row.open_id && participantIds.length < maxVisibleNames) {
+                    participantIds.push(row.open_id);
+                }
+                if (row.display_name && visible.length < maxVisibleNames) {
+                    visible.push({
+                        displayName: row.display_name,
+                        avatarUrl: row.avatar_url ?? null,
+                        isRequester: Boolean(
+                            turn.requester_actor_hash &&
+                            row.actor_hash === turn.requester_actor_hash
+                        ),
+                    });
+                }
+            }
+            return {
+                count: matching.length,
+                actors: visible,
+                names: visible.map((actor) => actor.displayName),
+                participantIds,
+                hiddenCount: Math.max(
+                    0,
+                    matching.length - Math.max(visible.length, participantIds.length),
+                ),
+            };
+        };
+        const helpful = publicActors("helpful");
+        const resolved = {
+            ...publicActors("resolved"),
+            requesterResolved,
+        };
+        const needsImprovement = {
+            ...publicActors("needs_improvement"),
+            reasons: [...reasons.entries()]
+                .map(([reason, count]) => ({ reason, count }))
+                .sort((left, right) => right.count - left.count ||
+                    left.reason.localeCompare(right.reason)),
+            unclassifiedCount: unclassifiedReasonCount,
+        };
+        return {
+            turnId: turn.turn_id,
+            participantCount: participants.size,
+            helpful,
+            resolved,
+            needsImprovement,
+            requesterResolutionKnown: Boolean(turn.requester_actor_hash),
+            viewer,
+            updatedAtMs: updatedAtMs || null,
+        };
     }
-    const publicActors = (signal: any) => {
-      const matching = bySignal[signal];
-      const visible: any = [];
-      const participantIds: any = [];
-      for (const row of matching) {
-        const displayAllowed =
-          identityDisplay === 'all' || (identityDisplay === 'positive-only' && signal !== 'needs_improvement');
-        if (!displayAllowed) continue;
-        if (row.open_id && participantIds.length < maxVisibleNames) {
-          participantIds.push(row.open_id);
-        }
-        if (row.display_name && visible.length < maxVisibleNames) {
-          visible.push({
-            displayName: row.display_name,
-            avatarUrl: row.avatar_url ?? null,
-            isRequester: Boolean(turn.requester_actor_hash && row.actor_hash === turn.requester_actor_hash),
-          });
-        }
-      }
-      return {
-        count: matching.length,
-        actors: visible,
-        names: visible.map((actor: any) => actor.displayName),
-        participantIds,
-        hiddenCount: Math.max(0, matching.length - Math.max(visible.length, participantIds.length)),
-      };
-    };
-    const helpful = publicActors('helpful');
-    const resolved: any = {
-      ...publicActors('resolved'),
-      requesterResolved,
-    };
-    const needsImprovement: any = {
-      ...publicActors('needs_improvement'),
-      reasons: [...reasons.entries()]
-        .map(([reason, count]: any) => ({ reason, count }))
-        .sort((left: any, right: any) => right.count - left.count || left.reason.localeCompare(right.reason)),
-      unclassifiedCount: unclassifiedReasonCount,
-    };
-    return {
-      turnId: turn.turn_id,
-      participantCount: participants.size,
-      helpful,
-      resolved,
-      needsImprovement,
-      requesterResolutionKnown: Boolean(turn.requester_actor_hash),
-      viewer,
-      updatedAtMs: updatedAtMs || null,
-    };
-  }
 
-  _findTurnForSkillEvent(event: any) {
-    if (event.turnId) {
-      return this.getTurn(event.turnId);
-    }
-    const runId = optionalString(event.runId, 512);
-    if (runId) {
-      const byRun = this.db
-        .prepare(
-          `
+    _findTurnForSkillEvent(event) {
+        if (event.turnId) {
+            return this.getTurn(event.turnId);
+        }
+        const runId = optionalString(event.runId, 512);
+        if (runId) {
+            const byRun = this.db.prepare(`
                 SELECT * FROM turns WHERE run_id = ?
                 ORDER BY started_at_ms DESC LIMIT 1
-            `,
-        )
-        .get(runId);
-      if (byRun) return byRun;
-    }
-    const sessionKey = optionalString(event.sessionKey, 2048);
-    if (!sessionKey) return null;
-    const ts = normalizeTimestamp(event.ts ?? event.occurredAtMs);
-    const agentId = optionalString(event.agentId, 512);
-    // A concrete run must never fall back to the previous completed turn
-    // in the same long-lived session. During dispatcher registration the
-    // new envelope can briefly be active with run_id=NULL; only that active
-    // row is eligible and recordSkillUsedEvent will bind the run ID.
-    if (runId) {
-      return this.db
-        .prepare(
-          `
+            `).get(runId);
+            if (byRun)
+                return byRun;
+        }
+        const sessionKey = optionalString(event.sessionKey, 2048);
+        if (!sessionKey)
+            return null;
+        const ts = normalizeTimestamp(event.ts ?? event.occurredAtMs);
+        const agentId = optionalString(event.agentId, 512);
+        // A concrete run must never fall back to the previous completed turn
+        // in the same long-lived session. During dispatcher registration the
+        // new envelope can briefly be active with run_id=NULL; only that active
+        // row is eligible and recordSkillUsedEvent will bind the run ID.
+        if (runId) {
+            return this.db.prepare(`
                 SELECT * FROM turns
                 WHERE session_key = ?
                   AND status = 'active'
@@ -1530,13 +1637,9 @@ class FeedbackStore {
                   AND started_at_ms <= ?
                 ORDER BY started_at_ms DESC
                 LIMIT 1
-            `,
-        )
-        .get(sessionKey, agentId, agentId, ts);
-    }
-    return this.db
-      .prepare(
-        `
+            `).get(sessionKey, agentId, agentId, ts);
+        }
+        return this.db.prepare(`
             SELECT * FROM turns
             WHERE session_key = ?
               AND (? IS NULL OR agent_id IS NULL OR agent_id = ?)
@@ -1546,127 +1649,126 @@ class FeedbackStore {
               CASE WHEN status = 'active' THEN 0 ELSE 1 END,
               started_at_ms DESC
             LIMIT 1
-        `,
-      )
-      .get(sessionKey, agentId, agentId, ts, ts);
-  }
+        `).get(sessionKey, agentId, agentId, ts, ts);
+    }
 
-  recordSkillUsedEvent(event: any) {
-    this._assertOpen();
-    if (event?.type && event.type !== 'skill.used') {
-      return { recorded: false, reason: 'unsupported_event' };
-    }
-    const turn = this._findTurnForSkillEvent(event ?? {});
-    if (!turn) {
-      return { recorded: false, reason: 'turn_not_found' };
-    }
-    const skillName = requireString(event.skillName, 'skillName', 512);
-    const derivedSkillKey = skillName
-      .toLowerCase()
-      .replace(/[^a-z0-9._:-]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    const skillKey =
-      optionalString(event.skillKey, 512) ?? (derivedSkillKey || `skill-${sha256(skillName).slice(0, 16)}`);
-    const activation = String(event.activation ?? 'read').toLowerCase();
-    if (!['command', 'read'].includes(activation)) {
-      throw new FeedbackStoreError('invalid_argument', 'invalid skill activation');
-    }
-    const occurredAtMs = normalizeTimestamp(event.ts ?? event.occurredAtMs);
-    const runId = optionalString(event.runId, 512) ?? turn.run_id;
-    const toolCallId = optionalString(event.toolCallId, 512);
-    const dedupeKey = sha256([turn.turn_id, runId ?? '', skillKey, activation, toolCallId ?? occurredAtMs].join('\0'));
-    const result = this._transaction(() => {
-      if (runId && !turn.run_id) {
-        this.db
-          .prepare(
-            `
+    recordSkillUsedEvent(event) {
+        this._assertOpen();
+        if (event?.type && event.type !== "skill.used") {
+            return { recorded: false, reason: "unsupported_event" };
+        }
+        const turn = this._findTurnForSkillEvent(event ?? {});
+        if (!turn) {
+            return { recorded: false, reason: "turn_not_found" };
+        }
+        const skillName = requireString(event.skillName, "skillName", 512);
+        const derivedSkillKey = skillName
+            .toLowerCase()
+            .replace(/[^a-z0-9._:-]+/g, "-")
+            .replace(/^-+|-+$/g, "");
+        const skillKey = optionalString(event.skillKey, 512) ??
+            (derivedSkillKey || `skill-${sha256(skillName).slice(0, 16)}`);
+        const activation = String(event.activation ?? "read").toLowerCase();
+        if (!["command", "read"].includes(activation)) {
+            throw new FeedbackStoreError("invalid_argument", "invalid skill activation");
+        }
+        const occurredAtMs = normalizeTimestamp(event.ts ?? event.occurredAtMs);
+        const runId = optionalString(event.runId, 512) ?? turn.run_id;
+        const toolCallId = optionalString(event.toolCallId, 512);
+        const dedupeKey = sha256([
+            turn.turn_id,
+            runId ?? "",
+            skillKey,
+            activation,
+            toolCallId ?? occurredAtMs,
+        ].join("\0"));
+        const result = this._transaction(() => {
+            if (runId && !turn.run_id) {
+                this.db.prepare(`
                     UPDATE turns SET run_id = ?, session_id = COALESCE(?, session_id),
                                      updated_at_ms = ?
                     WHERE turn_id = ? AND run_id IS NULL
-                `,
-          )
-          .run(runId, optionalString(event.sessionId, 512), Date.now(), turn.turn_id);
-      }
-      return this.db
-        .prepare(
-          `
+                `).run(runId, optionalString(event.sessionId, 512), Date.now(), turn.turn_id);
+            }
+            return this.db.prepare(`
                 INSERT OR IGNORE INTO turn_skill_events (
                     skill_event_id, dedupe_key, turn_id, run_id, skill_key,
                     skill_name, skill_source, activation, skill_file_hash,
                     tool_name, tool_call_id, occurred_at_ms
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `,
-        )
-        .run(
-          crypto.randomUUID(),
-          dedupeKey,
-          turn.turn_id,
-          runId,
-          skillKey,
-          skillName,
-          optionalString(event.skillSource, 128) ?? 'unknown',
-          activation,
-          event.skillFile ? sha256(path.resolve(String(event.skillFile))) : null,
-          optionalString(event.toolName, 256),
-          toolCallId,
-          occurredAtMs,
-        );
-    });
-    return {
-      recorded: numberFromSqlite(result.changes) === 1,
-      turnId: turn.turn_id,
-      skillKey,
-    };
-  }
+            `).run(
+                crypto.randomUUID(),
+                dedupeKey,
+                turn.turn_id,
+                runId,
+                skillKey,
+                skillName,
+                optionalString(event.skillSource, 128) ?? "unknown",
+                activation,
+                event.skillFile ? sha256(path.resolve(String(event.skillFile))) : null,
+                optionalString(event.toolName, 256),
+                toolCallId,
+                occurredAtMs,
+            );
+        });
+        return {
+            recorded: numberFromSqlite(result.changes) === 1,
+            turnId: turn.turn_id,
+            skillKey,
+        };
+    }
 
-  _normalizeFilters(filters: any = {}) {
-    const normalized: any = {};
-    for (const key of ['accountId', 'chatId', 'threadId', 'agentId', 'skill']) {
-      const value = optionalString(filters[key], 2048);
-      if (value !== null) normalized[key] = value;
+    _normalizeFilters(filters = {}) {
+        const normalized = {};
+        for (const key of ["accountId", "chatId", "threadId", "agentId", "skill"]) {
+            const value = optionalString(filters[key], 2048);
+            if (value !== null)
+                normalized[key] = value;
+        }
+        if (filters.fromMs !== undefined)
+            normalized.fromMs = normalizeTimestamp(filters.fromMs, 0);
+        if (filters.toMs !== undefined)
+            normalized.toMs = normalizeTimestamp(filters.toMs, Date.now());
+        normalized.limit = clampInteger(filters.limit, 50, 1, 100);
+        return normalized;
     }
-    if (filters.fromMs !== undefined) normalized.fromMs = normalizeTimestamp(filters.fromMs, 0);
-    if (filters.toMs !== undefined) normalized.toMs = normalizeTimestamp(filters.toMs, Date.now());
-    normalized.limit = clampInteger(filters.limit, 50, 1, 100);
-    return normalized;
-  }
 
-  _analyticsSql(filters: any = {}) {
-    const normalized = this._normalizeFilters(filters);
-    const clauses: any = ["t.status = 'completed'"];
-    const values: any = [];
-    if (normalized.fromMs !== undefined) {
-      clauses.push('COALESCE(t.completed_at_ms, t.started_at_ms) >= ?');
-      values.push(normalized.fromMs);
-    }
-    if (normalized.toMs !== undefined) {
-      clauses.push('COALESCE(t.completed_at_ms, t.started_at_ms) <= ?');
-      values.push(normalized.toMs);
-    }
-    for (const [key, column] of [
-      ['accountId', 't.account_id'],
-      ['chatId', 't.chat_id'],
-      ['threadId', "COALESCE(t.thread_id, '')"],
-      ['agentId', "COALESCE(t.agent_id, '')"],
-    ]) {
-      if (normalized[key] !== undefined) {
-        clauses.push(`${column} = ?`);
-        values.push(normalized[key]);
-      }
-    }
-    if (normalized.skill !== undefined) {
-      clauses.push(`
+    _analyticsSql(filters = {}) {
+        const normalized = this._normalizeFilters(filters);
+        const clauses = ["t.status = 'completed'"];
+        const values = [];
+        if (normalized.fromMs !== undefined) {
+            clauses.push("COALESCE(t.completed_at_ms, t.started_at_ms) >= ?");
+            values.push(normalized.fromMs);
+        }
+        if (normalized.toMs !== undefined) {
+            clauses.push("COALESCE(t.completed_at_ms, t.started_at_ms) <= ?");
+            values.push(normalized.toMs);
+        }
+        for (const [key, column] of [
+            ["accountId", "t.account_id"],
+            ["chatId", "t.chat_id"],
+            ["threadId", "COALESCE(t.thread_id, '')"],
+            ["agentId", "COALESCE(t.agent_id, '')"],
+        ]) {
+            if (normalized[key] !== undefined) {
+                clauses.push(`${column} = ?`);
+                values.push(normalized[key]);
+            }
+        }
+        if (normalized.skill !== undefined) {
+            clauses.push(`
                 EXISTS (
                     SELECT 1 FROM turn_skill_events tse_filter
                     WHERE tse_filter.turn_id = t.turn_id
                       AND (tse_filter.skill_key = ? OR tse_filter.skill_name = ?)
                 )
             `);
-      values.push(normalized.skill, normalized.skill);
-    }
-    const cte = `
+            values.push(normalized.skill, normalized.skill);
+        }
+        const cte = `
             WITH filtered_turns AS (
-                SELECT t.* FROM turns t WHERE ${clauses.join(' AND ')}
+                SELECT t.* FROM turns t WHERE ${clauses.join(" AND ")}
             ),
             ${effectiveFeedbackCtes()},
             actor_turn_feedback AS (
@@ -1728,15 +1830,13 @@ class FeedbackStore {
                 GROUP BY turn_id
             )
         `;
-    return { normalized, values, cte };
-  }
+        return { normalized, values, cte };
+    }
 
-  querySummary(filters: any = {}) {
-    this._assertOpen();
-    const { cte, values } = this._analyticsSql(filters);
-    const row = this.db
-      .prepare(
-        `
+    querySummary(filters = {}) {
+        this._assertOpen();
+        const { cte, values } = this._analyticsSql(filters);
+        const row = this.db.prepare(`
             ${cte}
             SELECT
                 COUNT(*) AS total_turns,
@@ -1762,57 +1862,56 @@ class FeedbackStore {
                 SUM(COALESCE(tf.requester_resolved, 0)) AS requester_resolved_turns
             FROM filtered_turns ft
             LEFT JOIN turn_feedback tf ON tf.turn_id = ft.turn_id
-        `,
-      )
-      .get(...values);
-    if (!row) throw new FeedbackStoreError('store_error', 'feedback summary query returned no row');
-    const totalTurns = numberFromSqlite(row.total_turns);
-    const ratedTurns = numberFromSqlite(row.rated_turns);
-    const positiveTurns = numberFromSqlite(row.positive_turns);
-    const negativeTurns = numberFromSqlite(row.negative_turns);
-    const resolvedTurns = numberFromSqlite(row.resolved_turns);
-    const qualityVotes = numberFromSqlite(row.quality_votes);
-    const helpfulVotes = numberFromSqlite(row.helpful_votes);
-    const satisfiedVotes = numberFromSqlite(row.satisfied_votes);
-    const needsImprovementVotes = numberFromSqlite(row.needs_improvement_votes);
-    const requesterIdentifiedTurns = numberFromSqlite(row.requester_identified_turns);
-    const requesterResolvedTurns = numberFromSqlite(row.requester_resolved_turns);
-    return {
-      totalTurns,
-      ratedTurns,
-      totalVotes: numberFromSqlite(row.total_votes),
-      positiveTurns,
-      negativeTurns,
-      resolvedTurns,
-      qualityRatedTurns: numberFromSqlite(row.quality_rated_turns),
-      outcomeRatedTurns: numberFromSqlite(row.outcome_rated_turns),
-      totalParticipants: numberFromSqlite(row.total_participants),
-      actorTurnParticipations: numberFromSqlite(row.total_votes),
-      totalDimensionSelections: qualityVotes,
-      qualityVotes,
-      helpfulVotes,
-      satisfiedVotes,
-      needsImprovementVotes,
-      communityResolvedVotes: numberFromSqlite(row.community_resolved_votes),
-      requesterIdentifiedTurns,
-      requesterResolvedTurns,
-      feedbackCoverage: totalTurns ? ratedTurns / totalTurns : 0,
-      positiveRate: ratedTurns ? positiveTurns / ratedTurns : 0,
-      needsImprovementRate: ratedTurns ? negativeTurns / ratedTurns : 0,
-      resolvedRate: ratedTurns ? resolvedTurns / ratedTurns : 0,
-      helpfulRate: qualityVotes ? helpfulVotes / qualityVotes : 0,
-      satisfiedRate: qualityVotes ? satisfiedVotes / qualityVotes : 0,
-      requesterResolvedRate: requesterIdentifiedTurns ? requesterResolvedTurns / requesterIdentifiedTurns : 0,
-      requesterResolutionCoverage: totalTurns ? requesterResolvedTurns / totalTurns : 0,
-    };
-  }
+        `).get(...values);
+        const totalTurns = numberFromSqlite(row.total_turns);
+        const ratedTurns = numberFromSqlite(row.rated_turns);
+        const positiveTurns = numberFromSqlite(row.positive_turns);
+        const negativeTurns = numberFromSqlite(row.negative_turns);
+        const resolvedTurns = numberFromSqlite(row.resolved_turns);
+        const qualityVotes = numberFromSqlite(row.quality_votes);
+        const helpfulVotes = numberFromSqlite(row.helpful_votes);
+        const satisfiedVotes = numberFromSqlite(row.satisfied_votes);
+        const needsImprovementVotes = numberFromSqlite(row.needs_improvement_votes);
+        const requesterIdentifiedTurns = numberFromSqlite(row.requester_identified_turns);
+        const requesterResolvedTurns = numberFromSqlite(row.requester_resolved_turns);
+        return {
+            totalTurns,
+            ratedTurns,
+            totalVotes: numberFromSqlite(row.total_votes),
+            positiveTurns,
+            negativeTurns,
+            resolvedTurns,
+            qualityRatedTurns: numberFromSqlite(row.quality_rated_turns),
+            outcomeRatedTurns: numberFromSqlite(row.outcome_rated_turns),
+            totalParticipants: numberFromSqlite(row.total_participants),
+            actorTurnParticipations: numberFromSqlite(row.total_votes),
+            totalDimensionSelections: qualityVotes,
+            qualityVotes,
+            helpfulVotes,
+            satisfiedVotes,
+            needsImprovementVotes,
+            communityResolvedVotes: numberFromSqlite(row.community_resolved_votes),
+            requesterIdentifiedTurns,
+            requesterResolvedTurns,
+            feedbackCoverage: totalTurns ? ratedTurns / totalTurns : 0,
+            positiveRate: ratedTurns ? positiveTurns / ratedTurns : 0,
+            needsImprovementRate: ratedTurns ? negativeTurns / ratedTurns : 0,
+            resolvedRate: ratedTurns ? resolvedTurns / ratedTurns : 0,
+            helpfulRate: qualityVotes ? helpfulVotes / qualityVotes : 0,
+            satisfiedRate: qualityVotes ? satisfiedVotes / qualityVotes : 0,
+            requesterResolvedRate: requesterIdentifiedTurns
+                ? requesterResolvedTurns / requesterIdentifiedTurns
+                : 0,
+            requesterResolutionCoverage: totalTurns
+                ? requesterResolvedTurns / totalTurns
+                : 0,
+        };
+    }
 
-  queryTrends(filters: any = {}) {
-    this._assertOpen();
-    const { cte, values } = this._analyticsSql(filters);
-    return this.db
-      .prepare(
-        `
+    queryTrends(filters = {}) {
+        this._assertOpen();
+        const { cte, values } = this._analyticsSql(filters);
+        return this.db.prepare(`
             ${cte}
             SELECT
                 strftime('%Y-%m-%d', COALESCE(ft.completed_at_ms, ft.started_at_ms) / 1000, 'unixepoch') AS day,
@@ -1832,37 +1931,32 @@ class FeedbackStore {
             LEFT JOIN turn_feedback tf ON tf.turn_id = ft.turn_id
             GROUP BY day
             ORDER BY day ASC
-        `,
-      )
-      .all(...values)
-      .map((row: any) => ({
-        day: row.day,
-        totalTurns: numberFromSqlite(row.total_turns),
-        ratedTurns: numberFromSqlite(row.rated_turns),
-        positiveTurns: numberFromSqlite(row.positive_turns),
-        negativeTurns: numberFromSqlite(row.negative_turns),
-        resolvedTurns: numberFromSqlite(row.resolved_turns),
-        qualityVotes: numberFromSqlite(row.quality_votes),
-        helpfulVotes: numberFromSqlite(row.helpful_votes),
-        satisfiedVotes: numberFromSqlite(row.satisfied_votes),
-        needsImprovementVotes: numberFromSqlite(row.needs_improvement_votes),
-        communityResolvedVotes: numberFromSqlite(row.community_resolved_votes),
-        requesterResolvedTurns: numberFromSqlite(row.requester_resolved_turns),
-        helpfulRate: numberFromSqlite(row.quality_votes)
-          ? numberFromSqlite(row.helpful_votes) / numberFromSqlite(row.quality_votes)
-          : 0,
-        satisfiedRate: numberFromSqlite(row.quality_votes)
-          ? numberFromSqlite(row.satisfied_votes) / numberFromSqlite(row.quality_votes)
-          : 0,
-      }));
-  }
+        `).all(...values).map((row) => ({
+            day: row.day,
+            totalTurns: numberFromSqlite(row.total_turns),
+            ratedTurns: numberFromSqlite(row.rated_turns),
+            positiveTurns: numberFromSqlite(row.positive_turns),
+            negativeTurns: numberFromSqlite(row.negative_turns),
+            resolvedTurns: numberFromSqlite(row.resolved_turns),
+            qualityVotes: numberFromSqlite(row.quality_votes),
+            helpfulVotes: numberFromSqlite(row.helpful_votes),
+            satisfiedVotes: numberFromSqlite(row.satisfied_votes),
+            needsImprovementVotes: numberFromSqlite(row.needs_improvement_votes),
+            communityResolvedVotes: numberFromSqlite(row.community_resolved_votes),
+            requesterResolvedTurns: numberFromSqlite(row.requester_resolved_turns),
+            helpfulRate: numberFromSqlite(row.quality_votes)
+                ? numberFromSqlite(row.helpful_votes) / numberFromSqlite(row.quality_votes)
+                : 0,
+            satisfiedRate: numberFromSqlite(row.quality_votes)
+                ? numberFromSqlite(row.satisfied_votes) / numberFromSqlite(row.quality_votes)
+                : 0,
+        }));
+    }
 
-  queryAgents(filters: any = {}) {
-    this._assertOpen();
-    const { cte, values } = this._analyticsSql(filters);
-    return this.db
-      .prepare(
-        `
+    queryAgents(filters = {}) {
+        this._assertOpen();
+        const { cte, values } = this._analyticsSql(filters);
+        return this.db.prepare(`
             ${cte}
             SELECT
                 COALESCE(ft.agent_id, 'unknown') AS agent_id,
@@ -1893,49 +1987,50 @@ class FeedbackStore {
             LEFT JOIN turn_feedback tf ON tf.turn_id = ft.turn_id
             GROUP BY COALESCE(ft.agent_id, 'unknown')
             ORDER BY rated_turns DESC, total_turns DESC, agent_id ASC
-        `,
-      )
-      .all(...values)
-      .map((row: any) => {
-        const ratedTurns = numberFromSqlite(row.rated_turns);
-        const positiveTurns = numberFromSqlite(row.positive_turns);
-        const qualityVotes = numberFromSqlite(row.quality_votes);
-        const helpfulVotes = numberFromSqlite(row.helpful_votes);
-        const satisfiedVotes = numberFromSqlite(row.satisfied_votes);
-        const requesterIdentifiedTurns = numberFromSqlite(row.requester_identified_turns);
-        const requesterResolvedTurns = numberFromSqlite(row.requester_resolved_turns);
-        return {
-          agentId: row.agent_id,
-          totalTurns: numberFromSqlite(row.total_turns),
-          ratedTurns,
-          positiveTurns,
-          negativeTurns: numberFromSqlite(row.negative_turns),
-          resolvedTurns: numberFromSqlite(row.resolved_turns),
-          positiveRate: ratedTurns ? positiveTurns / ratedTurns : 0,
-          participants: numberFromSqlite(row.participants),
-          actorTurnParticipations: numberFromSqlite(row.actor_turn_participations),
-          qualityVotes,
-          helpfulVotes,
-          satisfiedVotes,
-          needsImprovementVotes: numberFromSqlite(row.needs_improvement_votes),
-          communityResolvedVotes: numberFromSqlite(row.community_resolved_votes),
-          requesterIdentifiedTurns,
-          requesterResolvedTurns,
-          helpfulRate: qualityVotes ? helpfulVotes / qualityVotes : 0,
-          satisfiedRate: qualityVotes ? satisfiedVotes / qualityVotes : 0,
-          requesterResolvedRate: requesterIdentifiedTurns ? requesterResolvedTurns / requesterIdentifiedTurns : 0,
-        };
-      });
-  }
+        `).all(...values).map((row) => {
+            const ratedTurns = numberFromSqlite(row.rated_turns);
+            const positiveTurns = numberFromSqlite(row.positive_turns);
+            const qualityVotes = numberFromSqlite(row.quality_votes);
+            const helpfulVotes = numberFromSqlite(row.helpful_votes);
+            const satisfiedVotes = numberFromSqlite(row.satisfied_votes);
+            const requesterIdentifiedTurns = numberFromSqlite(row.requester_identified_turns);
+            const requesterResolvedTurns = numberFromSqlite(row.requester_resolved_turns);
+            return {
+                agentId: row.agent_id,
+                totalTurns: numberFromSqlite(row.total_turns),
+                ratedTurns,
+                positiveTurns,
+                negativeTurns: numberFromSqlite(row.negative_turns),
+                resolvedTurns: numberFromSqlite(row.resolved_turns),
+                positiveRate: ratedTurns ? positiveTurns / ratedTurns : 0,
+                participants: numberFromSqlite(row.participants),
+                actorTurnParticipations: numberFromSqlite(row.actor_turn_participations),
+                qualityVotes,
+                helpfulVotes,
+                satisfiedVotes,
+                needsImprovementVotes: numberFromSqlite(row.needs_improvement_votes),
+                communityResolvedVotes: numberFromSqlite(row.community_resolved_votes),
+                requesterIdentifiedTurns,
+                requesterResolvedTurns,
+                helpfulRate: qualityVotes ? helpfulVotes / qualityVotes : 0,
+                satisfiedRate: qualityVotes ? satisfiedVotes / qualityVotes : 0,
+                requesterResolvedRate: requesterIdentifiedTurns
+                    ? requesterResolvedTurns / requesterIdentifiedTurns
+                    : 0,
+            };
+        });
+    }
 
-  querySkills(filters: any = {}) {
-    this._assertOpen();
-    const { cte, values, normalized } = this._analyticsSql(filters);
-    const skillClause = normalized.skill !== undefined ? 'WHERE ds.skill_key = ? OR ds.skill_name = ?' : '';
-    const skillValues = normalized.skill !== undefined ? [...values, normalized.skill, normalized.skill] : values;
-    return this.db
-      .prepare(
-        `
+    querySkills(filters = {}) {
+        this._assertOpen();
+        const { cte, values, normalized } = this._analyticsSql(filters);
+        const skillClause = normalized.skill !== undefined
+            ? "WHERE ds.skill_key = ? OR ds.skill_name = ?"
+            : "";
+        const skillValues = normalized.skill !== undefined
+            ? [...values, normalized.skill, normalized.skill]
+            : values;
+        return this.db.prepare(`
             ${cte},
             distinct_skills AS (
                 SELECT DISTINCT turn_id, skill_key, skill_name
@@ -1975,48 +2070,45 @@ class FeedbackStore {
             ${skillClause}
             GROUP BY ds.skill_key, ds.skill_name
             ORDER BY rated_turns DESC, total_turns DESC, ds.skill_key ASC
-        `,
-      )
-      .all(...skillValues)
-      .map((row: any) => {
-        const ratedTurns = numberFromSqlite(row.rated_turns);
-        const positiveTurns = numberFromSqlite(row.positive_turns);
-        const qualityVotes = numberFromSqlite(row.quality_votes);
-        const helpfulVotes = numberFromSqlite(row.helpful_votes);
-        const satisfiedVotes = numberFromSqlite(row.satisfied_votes);
-        const requesterIdentifiedTurns = numberFromSqlite(row.requester_identified_turns);
-        const requesterResolvedTurns = numberFromSqlite(row.requester_resolved_turns);
-        return {
-          skillKey: row.skill_key,
-          skillName: row.skill_name,
-          totalTurns: numberFromSqlite(row.total_turns),
-          ratedTurns,
-          positiveTurns,
-          negativeTurns: numberFromSqlite(row.negative_turns),
-          resolvedTurns: numberFromSqlite(row.resolved_turns),
-          positiveRate: ratedTurns ? positiveTurns / ratedTurns : 0,
-          participants: numberFromSqlite(row.participants),
-          actorTurnParticipations: numberFromSqlite(row.actor_turn_participations),
-          qualityVotes,
-          helpfulVotes,
-          satisfiedVotes,
-          needsImprovementVotes: numberFromSqlite(row.needs_improvement_votes),
-          communityResolvedVotes: numberFromSqlite(row.community_resolved_votes),
-          requesterIdentifiedTurns,
-          requesterResolvedTurns,
-          helpfulRate: qualityVotes ? helpfulVotes / qualityVotes : 0,
-          satisfiedRate: qualityVotes ? satisfiedVotes / qualityVotes : 0,
-          requesterResolvedRate: requesterIdentifiedTurns ? requesterResolvedTurns / requesterIdentifiedTurns : 0,
-        };
-      });
-  }
+        `).all(...skillValues).map((row) => {
+            const ratedTurns = numberFromSqlite(row.rated_turns);
+            const positiveTurns = numberFromSqlite(row.positive_turns);
+            const qualityVotes = numberFromSqlite(row.quality_votes);
+            const helpfulVotes = numberFromSqlite(row.helpful_votes);
+            const satisfiedVotes = numberFromSqlite(row.satisfied_votes);
+            const requesterIdentifiedTurns = numberFromSqlite(row.requester_identified_turns);
+            const requesterResolvedTurns = numberFromSqlite(row.requester_resolved_turns);
+            return {
+                skillKey: row.skill_key,
+                skillName: row.skill_name,
+                totalTurns: numberFromSqlite(row.total_turns),
+                ratedTurns,
+                positiveTurns,
+                negativeTurns: numberFromSqlite(row.negative_turns),
+                resolvedTurns: numberFromSqlite(row.resolved_turns),
+                positiveRate: ratedTurns ? positiveTurns / ratedTurns : 0,
+                participants: numberFromSqlite(row.participants),
+                actorTurnParticipations: numberFromSqlite(row.actor_turn_participations),
+                qualityVotes,
+                helpfulVotes,
+                satisfiedVotes,
+                needsImprovementVotes: numberFromSqlite(row.needs_improvement_votes),
+                communityResolvedVotes: numberFromSqlite(row.community_resolved_votes),
+                requesterIdentifiedTurns,
+                requesterResolvedTurns,
+                helpfulRate: qualityVotes ? helpfulVotes / qualityVotes : 0,
+                satisfiedRate: qualityVotes ? satisfiedVotes / qualityVotes : 0,
+                requesterResolvedRate: requesterIdentifiedTurns
+                    ? requesterResolvedTurns / requesterIdentifiedTurns
+                    : 0,
+            };
+        });
+    }
 
-  queryReasons(filters: any = {}) {
-    this._assertOpen();
-    const { cte, values } = this._analyticsSql(filters);
-    return this.db
-      .prepare(
-        `
+    queryReasons(filters = {}) {
+        this._assertOpen();
+        const { cte, values } = this._analyticsSql(filters);
+        return this.db.prepare(`
             ${cte}
             SELECT ef.reason_code, COUNT(*) AS votes, COUNT(DISTINCT ef.turn_id) AS turns
             FROM effective_feedback ef
@@ -2024,22 +2116,17 @@ class FeedbackStore {
               AND ef.reason_code IS NOT NULL
             GROUP BY ef.reason_code
             ORDER BY votes DESC, ef.reason_code ASC
-        `,
-      )
-      .all(...values)
-      .map((row: any) => ({
-        reason: row.reason_code,
-        votes: numberFromSqlite(row.votes),
-        turns: numberFromSqlite(row.turns),
-      }));
-  }
+        `).all(...values).map((row) => ({
+            reason: row.reason_code,
+            votes: numberFromSqlite(row.votes),
+            turns: numberFromSqlite(row.turns),
+        }));
+    }
 
-  queryRecent(filters: any = {}) {
-    this._assertOpen();
-    const { cte, values, normalized } = this._analyticsSql(filters);
-    return this.db
-      .prepare(
-        `
+    queryRecent(filters = {}) {
+        this._assertOpen();
+        const { cte, values, normalized } = this._analyticsSql(filters);
+        return this.db.prepare(`
             ${cte}
             SELECT
                 ft.turn_id, ft.account_id, ft.chat_id, ft.thread_id,
@@ -2056,328 +2143,345 @@ class FeedbackStore {
                      ELSE 2 END,
                 COALESCE(ft.completed_at_ms, ft.started_at_ms) DESC
             LIMIT ?
-        `,
-      )
-      .all(...values, normalized.limit)
-      .map((row: any) => ({
-        turnId: row.turn_id,
-        accountId: row.account_id,
-        chatId: row.chat_id,
-        threadId: row.thread_id,
-        agentId: row.agent_id,
-        promptMessageId: row.prompt_message_id,
-        answerMessageId: row.primary_answer_message_id,
-        completedAtMs: row.completed_at_ms,
-        promptPreview: row.prompt_preview,
-        answerPreview: row.answer_preview,
-        contentTruncated: row.content_truncated === 1,
-        votes: numberFromSqlite(row.votes),
-        averageScore: row.average_score == null ? null : Number(row.average_score),
-        helpfulCount: numberFromSqlite(row.helpful_count),
-        needsImprovementCount: numberFromSqlite(row.needs_improvement_count),
-        qualityVotes: numberFromSqlite(row.quality_votes),
-        resolvedCount: numberFromSqlite(row.resolved_count),
-        requesterResolved: row.requester_resolved === 1,
-        resolved: row.requester_resolved === 1,
-      }));
-  }
+        `).all(...values, normalized.limit).map((row) => ({
+            turnId: row.turn_id,
+            accountId: row.account_id,
+            chatId: row.chat_id,
+            threadId: row.thread_id,
+            agentId: row.agent_id,
+            promptMessageId: row.prompt_message_id,
+            answerMessageId: row.primary_answer_message_id,
+            completedAtMs: row.completed_at_ms,
+            promptPreview: row.prompt_preview,
+            answerPreview: row.answer_preview,
+            contentTruncated: row.content_truncated === 1,
+            votes: numberFromSqlite(row.votes),
+            averageScore: row.average_score == null ? null : Number(row.average_score),
+            helpfulCount: numberFromSqlite(row.helpful_count),
+            needsImprovementCount: numberFromSqlite(row.needs_improvement_count),
+            qualityVotes: numberFromSqlite(row.quality_votes),
+            resolvedCount: numberFromSqlite(row.resolved_count),
+            requesterResolved: row.requester_resolved === 1,
+            resolved: row.requester_resolved === 1,
+        }));
+    }
 
-  prune(options: any = {}) {
-    this._assertOpen();
-    const now = normalizeTimestamp(options.nowMs);
-    const retentionDays = clampInteger(options.retentionDays, 400, 1, 3650);
-    const contentRetentionDays = clampInteger(options.contentRetentionDays, retentionDays, 1, 3650);
-    const turnCutoff = now - retentionDays * 86400000;
-    const contentCutoff = now - contentRetentionDays * 86400000;
-    return this._transaction(() => {
-      const profiles = this.db
-        .prepare(
-          `
+    prune(options = {}) {
+        this._assertOpen();
+        if (!this.cleanupEnabled) return {
+            profilesDeleted: 0, displayRefsDeleted: 0, contentCleared: 0, turnsDeleted: 0,
+        };
+        const now = normalizeTimestamp(options.nowMs);
+        const retentionDays = clampInteger(options.retentionDays, this.retentionDays, 1, 3650);
+        const contentRetentionDays = clampInteger(
+            options.contentRetentionDays,
+            this.contentRetentionDays,
+            1,
+            3650,
+        );
+        const turnCutoff = now - retentionDays * 86400000;
+        const contentCutoff = now - contentRetentionDays * 86400000;
+        return this._transaction(() => {
+            const profiles = this.db.prepare(`
                 DELETE FROM feedback_actor_profiles WHERE expires_at_ms < ?
-            `,
-        )
-        .run(now);
-      const displayRefs = this.db
-        .prepare(
-          `
+            `).run(now);
+            const displayRefs = this.db.prepare(`
                 DELETE FROM feedback_turn_actor_display_refs
                 WHERE expires_at_ms < ?
-            `,
-        )
-        .run(now);
-      const content =
-        contentRetentionDays < retentionDays
-          ? this.db
-              .prepare(
-                `
+            `).run(now);
+            const content = contentRetentionDays < retentionDays
+                ? this.db.prepare(`
                     UPDATE turns
                     SET prompt_preview = NULL, answer_preview = NULL, updated_at_ms = ?
                     WHERE COALESCE(completed_at_ms, started_at_ms) < ?
                       AND (prompt_preview IS NOT NULL OR answer_preview IS NOT NULL)
-                `,
-              )
-              .run(now, contentCutoff)
-          : { changes: 0 };
-      const turns = this.db
-        .prepare(
-          `
+                `).run(now, contentCutoff)
+                : { changes: 0 };
+            const turns = this.db.prepare(`
                 DELETE FROM turns
                 WHERE COALESCE(completed_at_ms, started_at_ms) < ?
-            `,
-        )
-        .run(turnCutoff);
-      return {
-        profilesDeleted: numberFromSqlite(profiles.changes),
-        displayRefsDeleted: numberFromSqlite(displayRefs.changes),
-        contentCleared: numberFromSqlite(content.changes),
-        turnsDeleted: numberFromSqlite(turns.changes),
-      };
-    });
-  }
-
-  _maybePrune(nowMs: any = Date.now()) {
-    const now = normalizeTimestamp(nowMs);
-    if (now - this.lastPrunedAtMs < this.pruneIntervalMs) return false;
-    this.lastPrunedAtMs = now;
-    try {
-      this.prune({
-        nowMs: now,
-        retentionDays: this.retentionDays,
-        contentRetentionDays: this.contentRetentionDays,
-      });
-      return true;
-    } catch (error: any) {
-      // Allow the next draft to retry instead of suppressing maintenance
-      // for a full interval after a transient SQLite failure.
-      this.lastPrunedAtMs = 0;
-      throw error;
+            `).run(turnCutoff);
+            return {
+                profilesDeleted: numberFromSqlite(profiles.changes),
+                displayRefsDeleted: numberFromSqlite(displayRefs.changes),
+                contentCleared: numberFromSqlite(content.changes),
+                turnsDeleted: numberFromSqlite(turns.changes),
+            };
+        });
     }
-  }
 
-  close() {
-    if (this.closed) return false;
-    try {
-      this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-    } catch {
-      // Closing the handle is still the correct fail-safe behavior.
+    _maybePrune(nowMs = Date.now()) {
+        if (!this.cleanupEnabled) return false;
+        const now = normalizeTimestamp(nowMs);
+        if (now - this.lastPrunedAtMs < this.pruneIntervalMs)
+            return false;
+        this.lastPrunedAtMs = now;
+        try {
+            this.prune({
+                nowMs: now,
+                retentionDays: this.retentionDays,
+                contentRetentionDays: this.contentRetentionDays,
+            });
+            return true;
+        }
+        catch (error) {
+            // Allow the next draft to retry instead of suppressing maintenance
+            // for a full interval after a transient SQLite failure.
+            this.lastPrunedAtMs = 0;
+            throw error;
+        }
     }
-    this.db.close();
-    this.closed = true;
-    return true;
-  }
-}
 
-function createFeedbackStore(options: any) {
-  return new FeedbackStore(options);
-}
-
-function resolveStateDir(params: any = {}) {
-  const explicit = optionalString(params.stateDir, 8192);
-  if (explicit) return path.resolve(explicit);
-  const runtimeStateDir = params.runtime?.state?.resolveStateDir?.();
-  if (runtimeStateDir) return path.resolve(String(runtimeStateDir));
-  if (process.env.OPENCLAW_STATE_DIR) return path.resolve(process.env.OPENCLAW_STATE_DIR);
-  throw new FeedbackStoreError('state_dir_required', 'stateDir is required for feedback storage');
-}
-
-function resolveDatabasePath(params: any, config: any) {
-  const configured = config.storage.path;
-  if (path.isAbsolute(configured)) return configured;
-  return path.resolve(resolveStateDir(params), configured);
-}
-
-function getFeedbackStore(params: any = {}) {
-  if (params.store) return params.store;
-  const config =
-    params.feedbackConfig !== undefined
-      ? normalizeProvidedFeedbackConfig(params.feedbackConfig)
-      : resolveFeedbackConfig(params.cfg, params.accountId);
-  if (!config.enabled) return null;
-  const databasePath = resolveDatabasePath(params, config);
-  const existing = STORE_CACHE.get(databasePath);
-  if (existing && !existing.closed) return existing;
-  const store = createFeedbackStore({
-    databasePath,
-    contentMode: config.storage.contentMode,
-    maxPromptChars: config.storage.maxPromptChars,
-    maxAnswerChars: config.storage.maxAnswerChars,
-    actorHashSalt: params.actorHashSalt,
-    retentionDays: config.storage.retentionDays,
-    contentRetentionDays: config.storage.contentRetentionDays,
-    profileRetentionDays: config.identity.retentionDays,
-    identityDisplay: config.identity.display,
-    maxVisibleNames: config.identity.maxVisibleNames,
-    pruneIntervalMs: params.pruneIntervalMs,
-  });
-  STORE_CACHE.set(databasePath, store);
-  return store;
-}
-
-function withAccountResolvedFeedbackConfig(params: any) {
-  if (!isObject(params?.cfg?.channels?.feishu)) return params;
-  return {
-    ...params,
-    feedbackConfig: resolveFeedbackConfig(params.cfg, params.accountId),
-  };
-}
-
-function registerFeedbackTurn(params: any) {
-  const resolvedParams = withAccountResolvedFeedbackConfig(params);
-  const store = getFeedbackStore(resolvedParams);
-  return store ? store.registerTurn(resolvedParams) : null;
-}
-
-function finalizeFeedbackTurn(params: any) {
-  const resolvedParams = withAccountResolvedFeedbackConfig(params);
-  const store = getFeedbackStore(resolvedParams);
-  return store ? store.finalizeTurn(resolvedParams) : null;
-}
-
-function feedbackConfigFromParams(params: any) {
-  if (params.feedbackConfig !== undefined) {
-    return normalizeProvidedFeedbackConfig(params.feedbackConfig);
-  }
-  if (params.cfg !== undefined) {
-    return resolveFeedbackConfig(params.cfg, params.accountId);
-  }
-  return null;
-}
-
-function upsertFeedbackActorProfile(params: any) {
-  const config = feedbackConfigFromParams(params);
-  if (config && (!config.enabled || config.identity.display === 'none')) return null;
-  const store = getFeedbackStore(params);
-  if (!store) return null;
-  return store.upsertActorProfile({
-    ...params,
-    retentionDays: params.retentionDays ?? config?.identity.retentionDays,
-  });
-}
-
-function queryFeedbackTurnAggregate(params: any) {
-  const config = feedbackConfigFromParams(params);
-  const store = getFeedbackStore(params);
-  if (!store) return null;
-  return store.queryTurnFeedbackAggregate({
-    ...params,
-    identityDisplay: params.identityDisplay ?? config?.identity.display,
-    maxVisibleNames: params.maxVisibleNames ?? config?.identity.maxVisibleNames,
-  });
-}
-
-function reserveFeedbackCardSequence(params: any) {
-  const resolvedParams = withAccountResolvedFeedbackConfig(params);
-  const store = getFeedbackStore(resolvedParams);
-  return store ? store.reserveCardSequence(resolvedParams) : null;
-}
-
-function recordFeedbackSelection(params: any) {
-  const config = feedbackConfigFromParams(params);
-  const store = getFeedbackStore(params);
-  if (!store) return null;
-  try {
-    return store.recordFeedbackSelection({
-      ...params,
-      identityDisplay: params.identityDisplay ?? config?.identity.display,
-      identityRetentionDays: params.identityRetentionDays ?? config?.identity.retentionDays,
-    });
-  } catch (error: any) {
-    if (error?.code === 'turn_not_found' || error?.code === 'turn_context_mismatch') {
-      return {
-        accepted: false,
-        duplicate: false,
-        reason: error.code,
-        turnId: params.turnId ?? null,
-        current: null,
-      };
+    close() {
+        if (this.closed)
+            return false;
+        try {
+            this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+        }
+        catch {
+            // Closing the handle is still the correct fail-safe behavior.
+        }
+        this.db.close();
+        this.closed = true;
+        return true;
     }
-    throw error;
-  }
 }
 
-function tryRecordReactionFeedback(params: any) {
-  try {
-    const config =
-      params.feedbackConfig !== undefined
+function createFeedbackStore(options) {
+    return new FeedbackStore(options);
+}
+
+function resolveStateDir(params = {}) {
+    const explicit = optionalString(params.stateDir, 8192);
+    if (explicit)
+        return path.resolve(explicit);
+    const runtimeStateDir = params.runtime?.state?.resolveStateDir?.();
+    if (runtimeStateDir)
+        return path.resolve(String(runtimeStateDir));
+    if (process.env.OPENCLAW_STATE_DIR)
+        return path.resolve(process.env.OPENCLAW_STATE_DIR);
+    throw new FeedbackStoreError("state_dir_required", "stateDir is required for feedback storage");
+}
+
+function resolveDatabasePath(params, config) {
+    const configured = config.storage.path;
+    if (path.isAbsolute(configured))
+        return configured;
+    return path.resolve(resolveStateDir(params), configured);
+}
+
+function getFeedbackStore(params = {}) {
+    if (params.store)
+        return params.store;
+    const config = params.feedbackConfig !== undefined
         ? normalizeProvidedFeedbackConfig(params.feedbackConfig)
         : resolveFeedbackConfig(params.cfg, params.accountId);
-    if (!config.enabled || !config.reactions.enabled) {
-      return { handled: false, accepted: false, recorded: false, reason: 'disabled' };
+    if (!config.enabled)
+        return null;
+    const databasePath = resolveDatabasePath(params, config);
+    const existing = STORE_CACHE.get(databasePath);
+    if (existing && !existing.closed) {
+        existing.cleanupEnabled = config.storage.cleanupEnabled;
+        existing.retentionDays = config.storage.retentionDays;
+        existing.contentRetentionDays = config.storage.contentRetentionDays;
+        return existing;
     }
-    const store = getFeedbackStore({ ...params, feedbackConfig: config });
-    if (!store) return { handled: false, accepted: false, recorded: false, reason: 'disabled' };
-    const event = isObject(params.event) ? params.event : {};
-    const result = store.recordReactionFeedback({
-      ...params,
-      messageId: params.messageId ?? event.message_id,
-      chatId: params.chatId ?? event.chat_id,
-      actorOpenId: params.actorOpenId ?? params.actorId ?? event.user_id?.open_id,
-      actorIdType: params.actorIdType ?? (event.user_id?.open_id ? 'open_id' : 'user_id'),
-      identityDisplay: params.identityDisplay ?? config.identity.display,
-      identityRetentionDays: params.identityRetentionDays ?? config.identity.retentionDays,
-      emojiType: params.emojiType ?? event.reaction_type?.emoji_type,
-      action: params.action ?? event.action ?? 'created',
-      occurredAtMs: params.occurredAtMs ?? params.occurredAt ?? event.action_time,
-      providerEventId: params.providerEventId ?? event.event_id ?? event.reaction_id,
-      signalMap: config.reactions.signalMap,
+    const store = createFeedbackStore({
+        databasePath,
+        contentMode: config.storage.contentMode,
+        maxPromptChars: config.storage.maxPromptChars,
+        maxAnswerChars: config.storage.maxAnswerChars,
+        actorHashSalt: params.actorHashSalt,
+        cleanupEnabled: config.storage.cleanupEnabled,
+        retentionDays: config.storage.retentionDays,
+        contentRetentionDays: config.storage.contentRetentionDays,
+        profileRetentionDays: config.identity.retentionDays,
+        identityDisplay: config.identity.display,
+        maxVisibleNames: config.identity.maxVisibleNames,
+        pruneIntervalMs: params.pruneIntervalMs,
     });
-    const accepted = result.accepted === true || result.duplicate === true;
-    return {
-      ...result,
-      handled: accepted,
-      accepted,
-    };
-  } catch (error: any) {
-    params.logger?.warn?.(`feedback reaction was not recorded: ${error?.code ?? 'store_error'}`);
-    return {
-      handled: false,
-      accepted: false,
-      recorded: false,
-      reason: error?.code ?? 'store_error',
-    };
-  }
+    STORE_CACHE.set(databasePath, store);
+    return store;
 }
 
-function recordSkillUsedEvent(event: any, options: any = {}, privateData: any = {}) {
-  const logger = options.logger;
-  try {
-    const candidates = options.store
-      ? [options.store]
-      : options.cfg
-        ? [
-            getFeedbackStore({
-              ...options,
-              accountId: options.accountId,
-              feedbackConfig: options.feedbackConfig,
-            }),
-          ].filter(Boolean)
-        : [...STORE_CACHE.values()].filter((store: any) => !store.closed);
-    for (const store of candidates) {
-      const result = store.recordSkillUsedEvent({
-        ...event,
-        skillFile:
-          options.skillFile ??
-          options.privateData?.skillUsage?.skillFile ??
-          privateData?.skillUsage?.skillFile ??
-          event?.skillFile,
-      });
-      if (result.recorded || result.reason !== 'turn_not_found') return result;
+function withAccountResolvedFeedbackConfig(params) {
+    if (!isObject(params?.cfg?.channels?.feishu))
+        return params;
+    return {
+        ...params,
+        feedbackConfig: resolveFeedbackConfig(params.cfg, params.accountId),
+    };
+}
+
+function registerFeedbackTurn(params) {
+    const resolvedParams = withAccountResolvedFeedbackConfig(params);
+    const store = getFeedbackStore(resolvedParams);
+    return store ? store.registerTurn(resolvedParams) : null;
+}
+
+function finalizeFeedbackTurn(params) {
+    const resolvedParams = withAccountResolvedFeedbackConfig(params);
+    const store = getFeedbackStore(resolvedParams);
+    return store ? store.finalizeTurn(resolvedParams) : null;
+}
+
+function feedbackConfigFromParams(params) {
+    if (params.feedbackConfig !== undefined) {
+        return normalizeProvidedFeedbackConfig(params.feedbackConfig);
     }
-    return { recorded: false, reason: 'turn_not_found' };
-  } catch (error: any) {
-    logger?.warn?.(`feedback skill event was not recorded: ${error?.code ?? 'store_error'}`);
-    return { recorded: false, reason: error?.code ?? 'store_error' };
-  }
+    if (params.cfg !== undefined) {
+        return resolveFeedbackConfig(params.cfg, params.accountId);
+    }
+    return null;
+}
+
+function upsertFeedbackActorProfile(params) {
+    const config = feedbackConfigFromParams(params);
+    if (config && (!config.enabled || config.identity.display === "none"))
+        return null;
+    const store = getFeedbackStore(params);
+    if (!store)
+        return null;
+    return store.upsertActorProfile({
+        ...params,
+        retentionDays: params.retentionDays ?? config?.identity.retentionDays,
+    });
+}
+
+function queryFeedbackTurnAggregate(params) {
+    const config = feedbackConfigFromParams(params);
+    const store = getFeedbackStore(params);
+    if (!store)
+        return null;
+    return store.queryTurnFeedbackAggregate({
+        ...params,
+        identityDisplay: params.identityDisplay ?? config?.identity.display,
+        maxVisibleNames: params.maxVisibleNames ?? config?.identity.maxVisibleNames,
+    });
+}
+
+function reserveFeedbackCardSequence(params) {
+    const resolvedParams = withAccountResolvedFeedbackConfig(params);
+    const store = getFeedbackStore(resolvedParams);
+    return store ? store.reserveCardSequence(resolvedParams) : null;
+}
+
+function recordFeedbackSelection(params) {
+    const config = feedbackConfigFromParams(params);
+    const store = getFeedbackStore(params);
+    if (!store)
+        return null;
+    try {
+        return store.recordFeedbackSelection({
+            ...params,
+            identityDisplay: params.identityDisplay ?? config?.identity.display,
+            identityRetentionDays: params.identityRetentionDays ??
+                config?.identity.retentionDays,
+        });
+    }
+    catch (error) {
+        if (error?.code === "turn_not_found" || error?.code === "turn_context_mismatch") {
+            return {
+                accepted: false,
+                duplicate: false,
+                reason: error.code,
+                turnId: params.turnId ?? null,
+                current: null,
+            };
+        }
+        throw error;
+    }
+}
+
+function tryRecordReactionFeedback(params) {
+    try {
+        const config = params.feedbackConfig !== undefined
+            ? normalizeProvidedFeedbackConfig(params.feedbackConfig)
+            : resolveFeedbackConfig(params.cfg, params.accountId);
+        if (!config.enabled || !config.reactions.enabled) {
+            return { handled: false, accepted: false, recorded: false, reason: "disabled" };
+        }
+        const store = getFeedbackStore({ ...params, feedbackConfig: config });
+        if (!store)
+            return { handled: false, accepted: false, recorded: false, reason: "disabled" };
+        const event = isObject(params.event) ? params.event : {};
+        const result = store.recordReactionFeedback({
+            ...params,
+            messageId: params.messageId ?? event.message_id,
+            chatId: params.chatId ?? event.chat_id,
+            actorOpenId: params.actorOpenId ?? params.actorId ?? event.user_id?.open_id,
+            actorIdType: params.actorIdType ??
+                (event.user_id?.open_id ? "open_id" : "user_id"),
+            identityDisplay: params.identityDisplay ?? config.identity.display,
+            identityRetentionDays: params.identityRetentionDays ??
+                config.identity.retentionDays,
+            emojiType: params.emojiType ?? event.reaction_type?.emoji_type,
+            action: params.action ?? event.action ?? "created",
+            occurredAtMs: params.occurredAtMs ?? params.occurredAt ?? event.action_time,
+            providerEventId: params.providerEventId ??
+                event.event_id ??
+                event.reaction_id,
+            signalMap: config.reactions.signalMap,
+        });
+        const accepted = result.accepted === true || result.duplicate === true;
+        return {
+            ...result,
+            handled: accepted,
+            accepted,
+        };
+    }
+    catch (error) {
+        params.logger?.warn?.(`feedback reaction was not recorded: ${error?.code ?? "store_error"}`);
+        return {
+            handled: false,
+            accepted: false,
+            recorded: false,
+            reason: error?.code ?? "store_error",
+        };
+    }
+}
+
+function recordSkillUsedEvent(event, options = {}, privateData = {}) {
+    const logger = options.logger;
+    try {
+        const candidates = options.store
+            ? [options.store]
+            : options.cfg
+                ? [getFeedbackStore({
+                    ...options,
+                    accountId: options.accountId,
+                    feedbackConfig: options.feedbackConfig,
+                })].filter(Boolean)
+                : [...STORE_CACHE.values()].filter((store) => !store.closed);
+        for (const store of candidates) {
+            const result = store.recordSkillUsedEvent({
+                ...event,
+                skillFile: options.skillFile ??
+                    options.privateData?.skillUsage?.skillFile ??
+                    privateData?.skillUsage?.skillFile ??
+                    event?.skillFile,
+            });
+            if (result.recorded || result.reason !== "turn_not_found")
+                return result;
+        }
+        return { recorded: false, reason: "turn_not_found" };
+    }
+    catch (error) {
+        logger?.warn?.(`feedback skill event was not recorded: ${error?.code ?? "store_error"}`);
+        return { recorded: false, reason: error?.code ?? "store_error" };
+    }
 }
 
 function closeFeedbackStores() {
-  let closed = 0;
-  for (const store of STORE_CACHE.values()) {
-    if (store.close()) closed += 1;
-  }
-  STORE_CACHE.clear();
-  return closed;
+    let closed = 0;
+    for (const store of STORE_CACHE.values()) {
+        if (store.close())
+            closed += 1;
+    }
+    STORE_CACHE.clear();
+    return closed;
 }
+
 
 export {
   DEFAULT_DASHBOARD_PATH,

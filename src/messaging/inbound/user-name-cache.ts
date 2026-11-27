@@ -17,6 +17,7 @@ import { LarkClient } from '../../core/lark-client';
 import { getUserNameCache } from './user-name-cache-store';
 import type { ChatMember, PrincipalKind, UserNameCache } from './user-name-cache-store';
 import { type PermissionError, extractPermissionError } from './permission';
+import { basicUserNames, displayName } from '../../core/user-basic-info.js';
 
 export { UserNameCache, clearUserNameCache, getUserNameCache } from './user-name-cache-store';
 
@@ -75,20 +76,34 @@ export async function batchResolveUserNames(params: {
       for (const item of items) {
         const openId: string | undefined = item.open_id;
         if (!openId) continue;
-        const name: string = item.name || item.display_name || item.nickname || item.en_name || '';
+        if (!chunk.includes(openId)) continue;
+        const name: string = displayName(item.name) || displayName(item.display_name) || displayName(item.nickname) || displayName(item.en_name);
+        if (!name) continue;
         cache.setWithKind(openId, name, 'user');
         result.set(openId, name);
         resolved.add(openId);
       }
-      // Cache empty names for IDs the API didn't return (no permission, etc.)
+      const basic = await basicUserNames(client, chunk.filter((id) => !resolved.has(id)));
+      for (const [id, name] of basic) {
+        cache.setWithKind(id, name, 'user');
+        result.set(id, name);
+        resolved.add(id);
+      }
+      // Negative cache only after both detail and basic-name queries failed.
       for (const id of chunk) {
         if (!resolved.has(id)) {
           cache.setWithKind(id, '', 'user');
           result.set(id, '');
         }
       }
-    } catch (err) {
-      log(`batchResolveUserNames: failed: ${String(err)}`);
+    } catch {
+      const basic = await basicUserNames(client, chunk);
+      for (const id of chunk) {
+        const name = basic.get(id) || '';
+        cache.setWithKind(id, name, 'user');
+        result.set(id, name);
+      }
+      if (!basic.size) log('batchResolveUserNames: optional name lookup unavailable');
     }
   }
 
@@ -349,8 +364,9 @@ export async function resolveUserName(params: {
   const cache = getUserNameCache(account.accountId);
   if (cache.has(openId)) return { name: cache.get(openId) ?? '' };
 
+  let client: any;
   try {
-    const client = LarkClient.fromAccount(account).sdk;
+    client = LarkClient.fromAccount(account).sdk;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const res: any = await client.contact.user.get({
       path: { user_id: openId },
@@ -358,10 +374,11 @@ export async function resolveUserName(params: {
     });
 
     const name: string =
-      res?.data?.user?.name ||
-      res?.data?.user?.display_name ||
-      res?.data?.user?.nickname ||
-      res?.data?.user?.en_name ||
+      displayName(res?.data?.user?.name) ||
+      displayName(res?.data?.user?.display_name) ||
+      displayName(res?.data?.user?.nickname) ||
+      displayName(res?.data?.user?.en_name) ||
+      (await basicUserNames(client, [openId])).get(openId) ||
       '';
 
     // Cache even empty names to avoid repeated API calls for users
@@ -369,6 +386,12 @@ export async function resolveUserName(params: {
     cache.setWithKind(openId, name, 'user');
     return { name: name || undefined };
   } catch (err) {
+    const basic = client ? await basicUserNames(client, [openId]) : new Map<string, string>();
+    if (basic.has(openId)) {
+      const resolvedName = basic.get(openId) ?? '';
+      cache.setWithKind(openId, resolvedName, 'user');
+      return { name: resolvedName || undefined };
+    }
     const permErr = extractPermissionError(err);
     if (permErr) {
       log(`feishu: permission error resolving user name: code=${permErr.code}`);
@@ -376,7 +399,7 @@ export async function resolveUserName(params: {
       cache.setWithKind(openId, '', 'user');
       return { permissionError: permErr };
     }
-    log(`feishu: failed to resolve user name for ${openId}: ${String(err)}`);
+    log('feishu: optional user name lookup unavailable');
     return {};
   }
 }

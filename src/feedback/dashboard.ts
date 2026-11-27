@@ -1,3 +1,4 @@
+import { resolveFeedbackAssetRoot } from './portal-assets';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -551,7 +552,7 @@ function createFeedbackDashboardHandler(options: any = {}) {
     throw new TypeError('feedback dashboard requires a FeedbackStore');
   }
   const basePath = normalizeBasePath(options.basePath);
-  const htmlPath = path.resolve(options.htmlPath ?? path.join(__dirname, 'feedback-dashboard.html'));
+  const htmlPath = path.resolve(options.htmlPath ?? path.join(resolveFeedbackAssetRoot(), 'dashboard.html'));
   return async function feedbackDashboardHandler(req: any, res: any) {
     const requestUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
     const pathname = requestUrl.pathname;

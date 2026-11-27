@@ -7,7 +7,7 @@
 import * as fsPromises from 'node:fs/promises';
 import * as path from 'node:path';
 import { Type } from '@sinclair/typebox';
-import type { OpenClawPluginApi } from 'openclaw/plugin-sdk';
+import type { OpenClawPluginApi } from '../../../core/sdk-compat';
 import { buildRandomTempFilePath } from 'openclaw/plugin-sdk/temp-path';
 import { getTicket } from '../../../core/lark-ticket';
 import { getLarkAccount } from '../../../core/accounts';

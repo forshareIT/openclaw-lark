@@ -151,11 +151,32 @@ const FeedbackConfigSchema = z
     answerPreviewChars: z.number().int().min(0).max(50000).optional(),
     databasePath: z.string().trim().min(1).optional(),
     retentionDays: z.number().int().min(1).max(3650).optional(),
+    cleanupEnabled: z.boolean().optional(),
+    storage: z.object({
+      path: z.string().trim().min(1).optional(),
+      databasePath: z.string().trim().min(1).optional(),
+      cleanupEnabled: z.boolean().optional(),
+      retentionDays: z.number().int().min(1).max(3650).optional(),
+      contentRetentionDays: z.number().int().min(1).max(3650).optional(),
+      contentMode: z.enum(['none', 'preview', 'full']).optional(),
+      maxPromptChars: z.number().int().min(0).max(100000).optional(),
+      maxAnswerChars: z.number().int().min(0).max(200000).optional(),
+    }).optional(),
     nativeReactions: z.boolean().optional(),
     identityDisplay: z.enum(['none', 'off', 'positive-only', 'all']).optional(),
     maxVisibleNames: z.number().int().min(0).max(8).optional(),
     identityRetentionDays: z.number().int().min(1).max(365).optional(),
     cardRefresh: z.boolean().optional(),
+    reasonCatalog: z.array(z.object({
+      code: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+      label: z.string().trim().min(1).max(60),
+      active: z.boolean().optional(),
+    })).max(68).optional(),
+    portal: z.object({
+      enabled: z.boolean().optional(),
+      publicUrl: z.string().url().optional(),
+      brand: z.enum(['feishu', 'lark']).optional(),
+    }).optional(),
     identity: z
       .object({
         display: z.enum(['none', 'off', 'positive-only', 'all']).optional(),
@@ -244,6 +265,13 @@ export const FeishuAccountConfigSchema = z.object({
     })
     .optional(),
   progressDisplay: z.enum(['off', 'live', 'live-and-collapsed']).optional(),
+  nativeProgress: z.boolean().optional(),
+  bufferFinalUntilComplete: z.boolean().optional(),
+  completionGuard: z.object({
+    enabled: z.boolean().optional(),
+    agentIds: z.array(z.string().min(1)).optional(),
+    maxAttempts: z.number().int().min(0).max(1).optional(),
+  }).strict().optional(),
   tools: FeishuToolsFlagSchema,
   footer: FeishuFooterSchema,
   markdown: MarkdownConfigSchema,
