@@ -10,7 +10,7 @@
  */
 
 import type { ClawdbotConfig } from '../core/sdk-compat';
-import { readSessionEntrySync } from '../core/sdk-compat';
+import { readSessionEntryAsync, readSessionEntrySync } from '../core/sdk-compat';
 import type { FeishuConfig } from '../core/types';
 
 export type ToolUseMode = 'off' | 'on' | 'full';
@@ -20,6 +20,36 @@ export interface ToolUseDisplayConfig {
   showToolUse: boolean;
   showToolResultDetails: boolean;
   showFullPaths: boolean;
+}
+
+export async function resolveToolUseDisplayConfigAsync(params: {
+  cfg: ClawdbotConfig;
+  feishuCfg: FeishuConfig | undefined;
+  agentId: string;
+  sessionKey: string;
+  body?: string;
+}): Promise<ToolUseDisplayConfig> {
+  const inline = extractInlineVerboseMode(params.body);
+  let sessionMode: ToolUseMode | undefined;
+  if (!inline) {
+    try {
+      const entry = await readSessionEntryAsync({
+        cfg: params.cfg,
+        agentId: params.agentId,
+        sessionKey: params.sessionKey,
+      });
+      sessionMode = normalizeToolUseMode((entry as { verboseLevel?: unknown } | undefined)?.verboseLevel);
+    } catch {
+      sessionMode = undefined;
+    }
+  }
+  const mode = inline ?? sessionMode ?? normalizeToolUseMode(params.cfg.agents?.defaults?.verboseDefault) ?? 'off';
+  return {
+    mode,
+    showToolUse: mode !== 'off',
+    showToolResultDetails: mode === 'full',
+    showFullPaths: params.feishuCfg?.toolUseDisplay?.showFullPaths === true,
+  };
 }
 
 export function resolveToolUseDisplayConfig(params: {

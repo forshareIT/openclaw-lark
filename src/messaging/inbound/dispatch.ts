@@ -29,7 +29,7 @@ import {
   threadScopedKey,
   unregisterActiveDispatcher,
 } from '../../channel/chat-queue';
-import { resolveToolUseDisplayConfig } from '../../card/tool-use-config';
+import { resolveToolUseDisplayConfigAsync } from '../../card/tool-use-config';
 import { isConversationStopIntent, isLikelyAbortText } from '../../channel/abort-detect';
 import { runWithBotPeerContext } from '../outbound/bot-peer-context';
 import { isCommentTarget } from '../../core/comment-target';
@@ -253,7 +253,7 @@ async function dispatchNormalMessage(
   }
 
   const effectiveSessionKey = dc.threadSessionKey ?? dc.route.sessionKey;
-  const toolUseDisplay = resolveToolUseDisplayConfig({
+  const toolUseDisplay = await resolveToolUseDisplayConfigAsync({
     cfg: dc.accountScopedCfg,
     feishuCfg: dc.account.config,
     agentId: dc.route.agentId,
