@@ -527,6 +527,8 @@ class StreamingCardController {
     completionGuard;
     completionGuardStatus = 'accepted';
     pendingFinalChunks = [];
+    pendingPreToolProgressText = '';
+    sawNativePreambleInAttempt = false;
     mediaDeliverySummary = '';
     nativeStatus = '';
     activeNativeTools = new Set();
@@ -654,6 +656,8 @@ class StreamingCardController {
             // Failed-attempt text is never a candidate for the next attempt.
             // Keep the observed tool timeline and commentary history intact.
             this.pendingFinalChunks = [];
+            this.pendingPreToolProgressText = '';
+            this.sawNativePreambleInAttempt = false;
             this.text.accumulatedText = '';
             this.text.completedText = '';
             this.text.streamingPrefix = '';
@@ -1228,6 +1232,31 @@ class StreamingCardController {
         this.rebuildProgressText();
         return true;
     }
+    noteBufferedBlockText(rawText) {
+        if (this.deps.bufferFinalUntilComplete !== true || this.deps.progressDisplay === 'off' || this.sawNativePreambleInAttempt)
+            return;
+        if (!this.shouldProceed('noteBufferedBlockText'))
+            return;
+        const raw = typeof rawText === 'string' ? rawText : '';
+        const split = (0, builder_1.splitReasoningText)(raw);
+        const candidate = (split.answerText ?? (0, builder_1.stripReasoningTags)(raw)).trim();
+        if (!candidate || candidate === reply_runtime_1.SILENT_REPLY_TOKEN)
+            return;
+        this.pendingPreToolProgressText = candidate;
+    }
+    promotePendingPreToolProgress() {
+        if (this.deps.bufferFinalUntilComplete !== true || this.deps.progressDisplay === 'off')
+            return false;
+        if (this.sawNativePreambleInAttempt) {
+            this.pendingPreToolProgressText = '';
+            return false;
+        }
+        const candidate = this.pendingPreToolProgressText.trim();
+        this.pendingPreToolProgressText = '';
+        if (!candidate || candidate === reply_runtime_1.SILENT_REPLY_TOKEN)
+            return false;
+        return this.captureProgressText(candidate);
+    }
     get terminalProgressText() {
         return this.deps.progressDisplay === 'live-and-collapsed'
             ? this.progress.completedText || undefined
@@ -1393,6 +1422,7 @@ class StreamingCardController {
             this.text.streamingPrefix = '';
             this.text.lastPartialText = '';
             this.pendingFinalChunks = [];
+            this.pendingPreToolProgressText = '';
             void this.updateNativeStatus(result.status === 'revising'
                 ? '正在继续核查…' : '正在结束本轮处理…').catch(() => {
                 log.warn('native completion status update failed');
@@ -1450,6 +1480,7 @@ class StreamingCardController {
             return;
         const candidate = this.pendingFinalChunks.join('\n\n').trim();
         this.pendingFinalChunks = [];
+        this.pendingPreToolProgressText = '';
         const text = candidate || this.authorizationChallenges.size ? this.validateFinalDelivery(candidate) : this.mediaDeliverySummary;
         this.text.completedText = text;
         this.text.accumulatedText = text;
@@ -1460,6 +1491,7 @@ class StreamingCardController {
         if (!this.shouldProceed('onDeliver'))
             return;
         if (kind === 'final' && this.deps.bufferFinalUntilComplete === true) {
+            this.pendingPreToolProgressText = '';
             const raw = payload.text ?? '';
             const split = (0, builder_1.splitReasoningText)(raw);
             const candidate = split.answerText ?? (0, builder_1.stripReasoningTags)(raw);
@@ -1536,6 +1568,8 @@ class StreamingCardController {
         if (payload.kind && payload.kind !== 'preamble')
             return;
         this.noteNativeActivity(receivedAt);
+        this.sawNativePreambleInAttempt = true;
+        this.pendingPreToolProgressText = '';
         if (!this.captureProgressText(payload.progressText, payload.itemId))
             return;
         await this.ensureCardCreated();
@@ -1621,9 +1655,21 @@ class StreamingCardController {
                 // Preserve a bounded, collapsed tool timeline below the status.
             }
         }
-        if (event?.stream !== 'tool' || !this.shouldDisplayToolUse)
+        if (event?.stream !== 'tool')
             return;
         const phase = typeof data.phase === 'string' ? data.phase : '';
+        const promotedPreToolProgress = currentAttempt && phase === 'start'
+            ? this.promotePendingPreToolProgress()
+            : false;
+        if (!this.shouldDisplayToolUse) {
+            if (promotedPreToolProgress) {
+                await this.ensureCardCreated();
+                if (this.shouldProceed('onAgentEvent.preToolProgress.postCreate') && this.cardKit.cardMessageId) {
+                    await this.throttledCardUpdate();
+                }
+            }
+            return;
+        }
         const toolName = typeof data.name === 'string' ? data.name : 'tool';
         const toolCallId = eventToolCallId || undefined;
         const source = event?.source === 'hook' ? 'hook' : 'public';
@@ -1671,6 +1717,10 @@ class StreamingCardController {
             return;
         if (!this.cardKit.cardMessageId)
             return;
+        if (promotedPreToolProgress) {
+            await this.throttledCardUpdate();
+            return;
+        }
         if (this.cardKit.cardKitCardId) {
             await this.throttledToolUseStatusUpdate();
             return;
@@ -1688,10 +1738,20 @@ class StreamingCardController {
         const attemptEpoch = this.resolveNativeToolAttempt(toolCallId);
         if (!this.bindCorrelation(payload.runId, toolCallId, payload.sessionKey))
             return;
+        const promotedPreToolProgress = attemptEpoch === this.nativeAttemptEpoch
+            ? this.promotePendingPreToolProgress()
+            : false;
         if (attemptEpoch === this.nativeAttemptEpoch)
             await this.noteNativeTool(toolCallId, false, 'direct', payload.name ?? 'tool');
-        if (!this.shouldDisplayToolUse)
+        if (!this.shouldDisplayToolUse) {
+            if (promotedPreToolProgress) {
+                await this.ensureCardCreated();
+                if (this.shouldProceed('onToolStart.preToolProgress.postCreate') && this.cardKit.cardMessageId) {
+                    await this.throttledCardUpdate();
+                }
+            }
             return;
+        }
         (0, tool_use_trace_store_1.recordToolUseStart)({
             traceKey: this.toolTraceKey,
             toolName: payload.name ?? 'tool',
@@ -1707,6 +1767,10 @@ class StreamingCardController {
             return;
         if (!this.cardKit.cardMessageId)
             return;
+        if (promotedPreToolProgress) {
+            await this.throttledCardUpdate();
+            return;
+        }
         if (this.cardKit.cardKitCardId) {
             await this.throttledToolUseStatusUpdate();
             return;
@@ -1817,8 +1881,9 @@ class StreamingCardController {
     async onPartialReply(payload) {
         if (ignoreSilentRun(payload))
             return;
-        if (!this.shouldProceed('onPartialReply') ||
-            (payload?.runId && payload.runId !== this.agentRunId))
+        if (!this.shouldProceed('onPartialReply'))
+            return;
+        if (payload?.runId && !this.bindCorrelation(payload.runId, undefined, payload?.sessionKey))
             return;
         this.noteNativeActivity();
         // Use splitReasoningText (consistent with onDeliver/onReasoningStream)
@@ -1830,8 +1895,13 @@ class StreamingCardController {
         const text = split.answerText ?? (0, builder_1.stripReasoningTags)(rawText);
         log.debug('onPartialReply', { len: text.length });
         if (this.deps.bufferFinalUntilComplete === true) {
-            if (text.trim())
+            const trimmed = text.trim();
+            if (trimmed) {
+                if (!this.sawNativePreambleInAttempt && trimmed !== reply_runtime_1.SILENT_REPLY_TOKEN) {
+                    this.pendingPreToolProgressText = trimmed;
+                }
                 await this.updateNativeStatus('正在整理答复…');
+            }
             return;
         }
         if (!text)

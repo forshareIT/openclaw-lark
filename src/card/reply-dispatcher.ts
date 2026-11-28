@@ -278,8 +278,10 @@ function createFeishuReplyDispatcher(params) {
                 text = '';
             // A rejected candidate may also arrive as a block. The native item
             // subscription already carries commentary, including when card creation fails.
-            if (controller && feishuCfg?.bufferFinalUntilComplete !== false && meta?.kind === 'block')
+            if (controller && feishuCfg?.bufferFinalUntilComplete !== false && meta?.kind === 'block') {
+                controller.noteBufferedBlockText(text);
                 return;
+            }
             // ---- Streaming card mode ----
             if (controller) {
                 const controllerText = reasoningText.trim() ? reasoningText : text;
@@ -547,7 +549,7 @@ function createFeishuReplyDispatcher(params) {
     };
 }
 function resolveEligibleSkills(cfg, agentId, skillFilter) {
-    const configured = cfg?.agents?.list?.find((item) => item?.id === agentId)?.skills;
+    const configured = cfg?.agents?.entries?.[agentId]?.skills ?? cfg?.agents?.list?.find((item) => item?.id === agentId)?.skills;
     const values = Array.isArray(skillFilter) && skillFilter.length > 0
         ? skillFilter
         : Array.isArray(configured)
