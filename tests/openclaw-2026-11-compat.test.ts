@@ -156,8 +156,17 @@ describe('Q4 prompt, Markdown table & bot-to-bot optimizations', () => {
     expect(concisePrompt).not.toContain('Feishu group & topic reply quality');
 
     const alarmPrompt = buildFeishuGroupSystemPrompt('强制回复', 'ou_bot_self', { senderIsAllowlistedBot: true });
+    expect(alarmPrompt).toContain('Allowlisted bot trigger');
+    expect(alarmPrompt).toContain('NO_REPLY');
     expect(alarmPrompt).toContain('强制回复');
     expect(alarmPrompt).not.toContain('do not reply');
+    expect(alarmPrompt).not.toContain('bot-to-bot loops');
+
+    const alarmPromptNoCustom = buildFeishuGroupSystemPrompt(undefined, 'ou_bot_self', { senderIsAllowlistedBot: true });
+    expect(alarmPromptNoCustom).toContain('Allowlisted bot trigger');
+    expect(alarmPromptNoCustom).toContain('never return NO_REPLY');
+    expect(alarmPromptNoCustom).not.toContain('do not reply');
+    expect(defPrompt).not.toContain('Allowlisted bot trigger');
   });
 
   it('only auto-mentions peer bots with valid ou_ open_id and skips cli_ app IDs', async () => {

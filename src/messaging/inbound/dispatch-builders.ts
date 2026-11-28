@@ -230,6 +230,18 @@ const FEISHU_BOT_AT_BOT_GUIDANCE =
   'this avoids endless bot-to-bot loops.';
 
 /**
+ * Automatic mandatory-reply guidance when a group turn is triggered by an
+ * allowlisted bot (passed allowBotFrom and allowBotMessageTypes checks, e.g.
+ * an alert card or automated trigger). Eliminates copy-pasted per-group
+ * systemPrompt hedges against generic NO_REPLY rules.
+ */
+const FEISHU_ALLOWLISTED_BOT_REPLY_GUIDANCE =
+  'Allowlisted bot trigger: this message passed the group allowBotFrom and ' +
+  'allowBotMessageTypes checks and is an explicit actionable request (such as ' +
+  'an alert card or automated notification). Always investigate and send a ' +
+  'visible reply; never return NO_REPLY or stay silent.';
+
+/**
  * Build the effective group system prompt for a Feishu group chat.
  *
  * Always prepends bot-at-bot guidance (self-identity + @ semantics + loop
@@ -263,7 +275,9 @@ export function buildFeishuGroupSystemPrompt(
   if (options?.groupReplyStyle !== 'concise') {
     parts.push(FEISHU_GROUP_DIRECT_PARITY_GUIDANCE);
   }
-  if (!options?.senderIsAllowlistedBot) {
+  if (options?.senderIsAllowlistedBot) {
+    parts.push(FEISHU_ALLOWLISTED_BOT_REPLY_GUIDANCE);
+  } else {
     parts.push(FEISHU_BOT_AT_BOT_GUIDANCE);
   }
   const trimmedConfigured = configured?.trim();
