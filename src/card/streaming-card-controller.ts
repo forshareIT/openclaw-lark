@@ -385,6 +385,96 @@ function resolveActiveController(input) {
         return undefined;
     return controller;
 }
+function isCommentaryTextBlock(block) {
+    if (!block || typeof block !== 'object')
+        return false;
+    if (block.phase === 'commentary')
+        return true;
+    const sig = block.textSignature;
+    if (sig && typeof sig === 'object') {
+        return sig.phase === 'commentary';
+    }
+    if (typeof sig === 'string') {
+        const trimmed = sig.trim();
+        if (trimmed === 'commentary')
+            return true;
+        if (trimmed.startsWith('{')) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                if (parsed && typeof parsed === 'object' && parsed.phase === 'commentary')
+                    return true;
+            }
+            catch {
+                // Ignore non-JSON opaque text signatures.
+            }
+        }
+    }
+    return false;
+}
+function extractPreToolProgressFromAssistantMessage(message) {
+    if (!message || typeof message !== 'object' || message.role !== 'assistant')
+        return null;
+    if (message.stopReason === 'error' || message.stopReason === 'aborted')
+        return null;
+    if (!Array.isArray(message.content) || message.content.length === 0)
+        return null;
+    const hasToolCall = message.content.some((block) => block && typeof block === 'object' &&
+        (block.type === 'toolCall' || block.type === 'tool_use' || block.type === 'tool-call'));
+    if (!hasToolCall)
+        return null;
+    const textParts = [];
+    for (const block of message.content) {
+        if (!block || typeof block !== 'object' || block.type !== 'text')
+            continue;
+        if (isCommentaryTextBlock(block))
+            return null;
+        if (typeof block.text === 'string' && block.text.trim()) {
+            textParts.push(block.text.trim());
+        }
+    }
+    if (textParts.length === 0)
+        return null;
+    const combined = textParts.join('\n\n');
+    const split = (0, builder_1.splitReasoningText)(combined);
+    const cleaned = (split.answerText ?? (0, builder_1.stripReasoningTags)(combined)).trim();
+    if (!cleaned || cleaned === reply_runtime_1.SILENT_REPLY_TOKEN)
+        return null;
+    return cleaned;
+}
+/**
+ * Read-only synchronous observer for OpenClaw's `before_message_write` hook.
+ *
+ * When `before_agent_finalize` (completionGuard) is registered, OpenClaw >= 2026.11
+ * sets `deferBlockReplyDelivery = true` and holds back non-commentary `onPartialReply`
+ * / `onBlockReply` events until end-of-run, where earlier pre-tool turns are discarded
+ * as superseded. Observing `before_message_write` on assistant messages that carry BOTH
+ * visible text (without `phase: "commentary"`) AND a tool-call block lets Google/Chat
+ * models stream live progress into the Feishu card and preserve it in collapsed
+ * `过程更新`, without ever capturing final answers or rejected candidates and without
+ * mutating the persisted message.
+ */
+function routePreToolAssistantMessageToActiveController(event, ctx) {
+    if (ignoreSilentRun({
+        ...event,
+        trigger: ctx?.trigger ?? event?.trigger,
+        silentExpected: ctx?.silentExpected ?? event?.silentExpected,
+    }))
+        return;
+    const text = extractPreToolProgressFromAssistantMessage(event?.message);
+    if (!text)
+        return;
+    const controller = resolveActiveController({
+        runId: ctx?.runId ?? event?.runId,
+        sessionKey: ctx?.sessionKey ?? event?.sessionKey,
+        agentId: ctx?.agentId,
+        channelId: ctx?.channelId,
+        trigger: ctx?.trigger,
+        silentExpected: ctx?.silentExpected,
+    });
+    if (!controller)
+        return;
+    controller.enqueuePreToolAssistantProgress(text);
+}
 /** Route sanitized host agent events to exactly one active card. */
 function routeAgentEventToActiveController(event) {
     return routeCorrelatedAgentEvent({ ...event, source: 'public' });
@@ -1257,6 +1347,33 @@ class StreamingCardController {
             return false;
         return this.captureProgressText(candidate);
     }
+    enqueuePreToolAssistantProgress(rawText) {
+        if (this.deps.bufferFinalUntilComplete !== true || this.deps.progressDisplay === 'off')
+            return;
+        if (this.sawNativePreambleInAttempt || !this.shouldProceed('enqueuePreToolAssistantProgress'))
+            return;
+        const candidate = typeof rawText === 'string' ? rawText.trim() : '';
+        if (!candidate || candidate === reply_runtime_1.SILENT_REPLY_TOKEN)
+            return;
+        this.pendingPreToolProgressText = '';
+        this.noteNativeActivity();
+        if (!this.captureProgressText(candidate))
+            return;
+        this.agentEventChain = this.agentEventChain
+            .then(async () => {
+            if (!this.shouldProceed('onPreToolAssistantProgress'))
+                return;
+            await this.ensureCardCreated();
+            if (!this.shouldProceed('onPreToolAssistantProgress.postCreate'))
+                return;
+            if (!this.cardKit.cardMessageId)
+                return;
+            await this.throttledCardUpdate();
+        })
+            .catch((err) => {
+            log.warn('onPreToolAssistantProgress failed', { err: String(err) });
+        });
+    }
     get terminalProgressText() {
         return this.deps.progressDisplay === 'live-and-collapsed'
             ? this.progress.completedText || undefined
@@ -1718,6 +1835,9 @@ class StreamingCardController {
         if (!this.cardKit.cardMessageId)
             return;
         if (promotedPreToolProgress) {
+            if (this.cardKit.cardKitCardId) {
+                this.toolUsePanelRevision += 1;
+            }
             await this.throttledCardUpdate();
             return;
         }
@@ -1768,6 +1888,9 @@ class StreamingCardController {
         if (!this.cardKit.cardMessageId)
             return;
         if (promotedPreToolProgress) {
+            if (this.cardKit.cardKitCardId) {
+                this.toolUsePanelRevision += 1;
+            }
             await this.throttledCardUpdate();
             return;
         }
@@ -2651,6 +2774,7 @@ export {
   routeAgentEndToActiveController,
   routeLlmMetricsToActiveController,
   routeToolHookToActiveController,
+  routePreToolAssistantMessageToActiveController,
   _registerActiveControllerForTesting,
   _unregisterActiveControllerForTesting,
   _bindControllerRunForTesting,

@@ -32,6 +32,7 @@ import {
   routeAgentEndToActiveController,
   routeAgentEventToActiveController,
   routeLlmMetricsToActiveController,
+  routePreToolAssistantMessageToActiveController,
   routeToolHookToActiveController,
 } from './src/card/streaming-card-controller';
 import { registerFeedbackDashboard } from './src/feedback/dashboard';
@@ -223,6 +224,11 @@ const plugin = {
     });
     (api as any).on('llm_output', (event: any, ctx: any) => {
       routeLlmMetricsToActiveController('output', event, ctx);
+    });
+    // Strictly synchronous read-only observer: captures non-commentary pre-tool
+    // progress text before OpenClaw deferBlockReplyDelivery discards earlier turns.
+    (api as any).on('before_message_write', (event: any, ctx: any) => {
+      routePreToolAssistantMessageToActiveController(event, ctx);
     });
     (api as any).on('before_agent_finalize', async (event: any, ctx: any) => {
       if (event?.runId && ctx?.runId && event.runId !== ctx.runId) {
