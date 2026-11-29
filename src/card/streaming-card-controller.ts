@@ -218,6 +218,31 @@ function sanitizeTerminalError(value) {
         return 'The agent run failed before producing a final response.';
     return text.length > 800 ? `${text.slice(0, 799)}…` : text;
 }
+function summarizeTransientAttemptError(value) {
+    const raw = typeof value === 'string' ? value : sanitizeTerminalError(value);
+    const lower = raw.toLowerCase();
+    if (/\b429\b|rate[_ -]?limit|too many requests|quota|限流/.test(lower))
+        return '触发限流（429）';
+    if (/\b504\b|timed? ?out|etimedout|timeout|超时/.test(lower))
+        return '请求超时';
+    if (/\b50[023]\b|bad gateway|service unavailable|overloaded|upstream|econnreset|econnrefused|socket|network|disconnected|terminated|fetch failed/.test(lower))
+        return '上游服务暂不可用';
+    if (/context[_ -]?length|too many tokens|maximum context|上下文/.test(lower))
+        return '上下文超限';
+    return '上游请求异常';
+}
+function isReplacementRunStartEvent(event) {
+    const data = event?.data;
+    if (!data || typeof data !== 'object')
+        return false;
+    if (event.stream === 'metrics' && event.source === 'hook' && data.phase === 'input')
+        return true;
+    if (event.stream === 'lifecycle' && data.phase === 'start')
+        return true;
+    if (event.stream === 'codex_app_server.usage' && data.phase === 'last_request')
+        return true;
+    return false;
+}
 function bufferAgentEvent(event) {
     const runId = normalizeCorrelationId(event?.runId);
     if (!runId || retiredRunIds.has(runId))
@@ -335,9 +360,10 @@ function routeCorrelatedAgentEvent(input) {
     let controller = runId ? controllerByRunId.get(runId) : undefined;
     controller ??= resolveUniqueToolCallController(toolCallId);
     controller ??= resolveUniqueAliasController(alias, runId);
-    // Only an authenticated llm_input may rotate an ended attempt to a new
-    // host run. A tool, generic lifecycle event or reused alias cannot do so.
-    if (!controller && event.stream === 'metrics' && event.source === 'hook' && event.data.phase === 'input') {
+    // Rotate an active controller to a fallback/retry run across both embedded Pi
+    // (hook metrics/input) and @openclaw/codex (lifecycle:start / codex_app_server.usage,
+    // which never emit llm_input). Stale retired runIds and cross-session events remain blocked.
+    if (!controller && runId && isReplacementRunStartEvent(event)) {
         const previous = resolveUniqueAliasController(alias);
         if (previous?.canBeginReplacementRun(event)) {
             const oldRunId = previous.agentRunId;
@@ -345,6 +371,7 @@ function routeCorrelatedAgentEvent(input) {
             pendingEventsByRunId.delete(oldRunId);
             retiredRunIds.set(oldRunId, Date.now() + CORRELATION_PENDING_TTL_MS);
             previous.agentRunId = null;
+            previous.prepareForReplacementRun(oldRunId, runId, event);
             controller = previous;
         }
     }
@@ -636,6 +663,12 @@ class StreamingCardController {
     nativeToolAttemptEpochs = new Map();
     nativeAttemptEnded = false;
     pendingNativeAttemptError = null;
+    lastAttemptResetRunId = null;
+    previousAttemptModel = null;
+    previousAttemptModelDisplay = null;
+    pendingFallbackNoticeEpoch = null;
+    announcedFallbackModelForEpoch = null;
+    fallbackSwitchCount = 0;
     nativeHeartbeatTimer = null;
     nativeHeartbeatInFlight = false;
     lastFlushedNativeStatus = null;
@@ -717,13 +750,87 @@ class StreamingCardController {
             this.nativeToolAttemptEpochs.delete(this.nativeToolAttemptEpochs.keys().next().value);
         return this.nativeAttemptEpoch;
     }
+    currentObservedModel() {
+        const raw = this.runFooterMetrics?.model ?? this.nativeFooterMetrics?.model;
+        return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+    }
+    resolveDisplayModelName(model, nativeCodex = false) {
+        if (typeof model !== 'string' || !model.trim())
+            return null;
+        const trimmed = model.trim();
+        return (0, model_display_1.resolveModelDisplay)(this.deps.cfg, trimmed, { nativeCodex }) ?? trimmed;
+    }
+    currentObservedModelDisplay() {
+        const raw = this.currentObservedModel();
+        if (!raw)
+            return null;
+        const nativeCodex = !this.runFooterMetrics && Boolean(this.nativeFooterMetrics);
+        return this.resolveDisplayModelName(raw, nativeCodex);
+    }
+    beginFreshAttemptState(runId) {
+        this.nativeAttemptEpoch += 1;
+        this.lastAttemptResetRunId = runId ?? null;
+        this.nativeAttemptEnded = false;
+        this.pendingNativeAttemptError = null;
+        this.nativeRunEnded = false;
+        this.activeNativeTools.clear();
+        this.nativeToolOrigins.clear();
+        this.nativePublicToolFamilies.clear();
+        // Failed-attempt text is never a candidate for the next attempt.
+        // Keep the observed tool timeline and commentary history intact.
+        this.pendingFinalChunks = [];
+        this.pendingPreToolProgressText = '';
+        this.sawNativePreambleInAttempt = false;
+        this.text.accumulatedText = '';
+        this.text.completedText = '';
+        this.text.streamingPrefix = '';
+        this.text.lastPartialText = '';
+        (0, tool_use_trace_store_1.beginToolUseTraceAttempt)(this.toolTraceKey, runId, this.nativeAttemptEpoch);
+        this.completionGuard.beginAttempt({ runId });
+        this.completionGuardStatus = 'accepted';
+    }
+    prepareForReplacementRun(_oldRunId, newRunId, _event) {
+        this.previousAttemptModel = this.currentObservedModel();
+        this.previousAttemptModelDisplay = this.currentObservedModelDisplay();
+        this.fallbackSwitchCount += 1;
+        // Clear previous attempt footer metrics so stale model/tokens never leak into the replacement attempt.
+        this.runFooterMetrics = null;
+        if (this.nativeFooterAttemptKey) {
+            this.retiredNativeFooterAttempts.add(this.nativeFooterAttemptKey);
+            if (this.retiredNativeFooterAttempts.size > 64)
+                this.retiredNativeFooterAttempts.delete(this.retiredNativeFooterAttempts.values().next().value);
+        }
+        this.nativeFooterAttemptKey = null;
+        this.nativeFooterMetrics = null;
+        this.beginFreshAttemptState(newRunId);
+        this.pendingFallbackNoticeEpoch = this.nativeAttemptEpoch;
+        this.announcedFallbackModelForEpoch = null;
+    }
     canBeginReplacementRun(event) {
         const data = event?.data;
-        return !this.isTerminalPhase && !this.dispatchFullyComplete && this.nativeAttemptEnded &&
-            Boolean(this.agentRunId) && event.runId !== this.agentRunId &&
-            !retiredRunIds.has(event.runId) && data?.agentId === this.deps.agentId &&
-            Boolean(this.agentSessionId) && data.sessionId === this.agentSessionId &&
-            this.sessionAliases.has(normalizeSessionKey(event.sessionKey));
+        if (this.isTerminalPhase || this.dispatchFullyComplete ||
+            !this.agentRunId || !event?.runId || event.runId === this.agentRunId ||
+            retiredRunIds.has(event.runId) ||
+            !this.sessionAliases.has(normalizeSessionKey(event.sessionKey))) {
+            return false;
+        }
+        const attemptFailedOrEnded = this.nativeAttemptEnded || Boolean(this.pendingNativeAttemptError);
+        if (event.stream === 'metrics' && event.source === 'hook' && data?.phase === 'input') {
+            if (data.agentId !== this.deps.agentId || !data.sessionId)
+                return false;
+            // Allow even when primary Codex failed before emitting sessionId, or when
+            // fallback started before an async agent_end hook landed on the same session.
+            return !this.agentSessionId || data.sessionId === this.agentSessionId;
+        }
+        if (event.stream === 'lifecycle' && data?.phase === 'start') {
+            return attemptFailedOrEnded;
+        }
+        if (event.stream === 'codex_app_server.usage' && data?.phase === 'last_request') {
+            if (!attemptFailedOrEnded || data.agentId !== this.deps.agentId)
+                return false;
+            return !this.agentSessionId || !data.sessionId || data.sessionId === this.agentSessionId;
+        }
+        return false;
     }
     observeNativeAttempt(event) {
         const stamped = nativeEventAttempts.get(event);
@@ -735,33 +842,16 @@ class StreamingCardController {
             return false;
         if (event.stream === 'metrics' && data.phase === 'input' &&
             data.agentId === this.deps.agentId && data.sessionId &&
-            (!this.agentSessionId || data.sessionId === this.agentSessionId)) {
-            this.nativeAttemptEpoch += 1;
-            this.nativeAttemptEnded = false;
-            this.pendingNativeAttemptError = null;
-            this.nativeRunEnded = false;
-            this.activeNativeTools.clear();
-            this.nativeToolOrigins.clear();
-            this.nativePublicToolFamilies.clear();
-            // Failed-attempt text is never a candidate for the next attempt.
-            // Keep the observed tool timeline and commentary history intact.
-            this.pendingFinalChunks = [];
-            this.pendingPreToolProgressText = '';
-            this.sawNativePreambleInAttempt = false;
-            this.text.accumulatedText = '';
-            this.text.completedText = '';
-            this.text.streamingPrefix = '';
-            this.text.lastPartialText = '';
-            (0, tool_use_trace_store_1.beginToolUseTraceAttempt)(this.toolTraceKey, event.runId, this.nativeAttemptEpoch);
-            this.completionGuard.beginAttempt({ runId: event.runId });
-            this.completionGuardStatus = 'accepted';
+            (!this.agentSessionId || data.sessionId === this.agentSessionId) &&
+            this.lastAttemptResetRunId !== event.runId) {
+            this.beginFreshAttemptState(event.runId);
         }
         const epoch = event.stream === 'tool'
             ? this.resolveNativeToolAttempt(extractToolCallId(event)) : this.nativeAttemptEpoch;
         nativeEventAttempts.set(event, { controller: this, epoch });
         if (epoch !== this.nativeAttemptEpoch)
             return false;
-        if (event.stream === 'error') {
+        if (event.stream === 'error' || (event.stream === 'lifecycle' && data.phase === 'error')) {
             this.nativeAttemptEnded = true;
             this.pendingNativeAttemptError = sanitizeTerminalError(data.error);
             this.activeNativeTools.clear();
@@ -1720,8 +1810,37 @@ class StreamingCardController {
             const challenge = auth_delivery.extractAuthorizationChallenge(data.name, data.authorizationChallenge);
             if (challenge) this.authorizationChallenges.set(data.name, challenge);
         }
+        const emitFallbackSwitchUpdate = async () => {
+            if (this.pendingFallbackNoticeEpoch !== this.nativeAttemptEpoch)
+                return false;
+            const currentModelDisplay = this.currentObservedModelDisplay();
+            const announceKey = currentModelDisplay ?? '__pending__';
+            if (this.announcedFallbackModelForEpoch === announceKey)
+                return false;
+            this.announcedFallbackModelForEpoch = announceKey;
+            let statusText;
+            if (currentModelDisplay) {
+                statusText = this.previousAttemptModelDisplay && currentModelDisplay !== this.previousAttemptModelDisplay
+                    ? `已自动切换至备用模型 ${currentModelDisplay}，继续执行排查…`
+                    : `正在使用 ${currentModelDisplay} 继续执行排查…`;
+            }
+            else {
+                statusText = '已切换至备用执行通道，继续排查中…';
+            }
+            const updatedProgress = this.captureProgressText(`🔄 ${statusText}`, `fallback:switch:${this.nativeAttemptEpoch}`);
+            await this.updateNativeStatus(statusText, true);
+            if (updatedProgress) {
+                await this.ensureCardCreated();
+                if (this.shouldProceed('onAgentEvent.fallbackSwitch') && this.cardKit.cardMessageId) {
+                    await this.throttledCardUpdate();
+                }
+            }
+            this.scheduleNativeHeartbeat();
+            return true;
+        };
         if (['metrics', 'codex_app_server.usage'].includes(event?.stream)) {
-            if (event.stream === 'metrics' && data.phase === 'input') {
+            const announced = await emitFallbackSwitchUpdate();
+            if (!announced && event.stream === 'metrics' && data.phase === 'input') {
                 await this.updateNativeStatus(this.nativeAttemptEpoch > 1 ? '正在恢复执行…' : '正在处理请求…');
                 this.scheduleNativeHeartbeat();
             }
@@ -1730,10 +1849,23 @@ class StreamingCardController {
         const activityAt = currentAttempt && knownSession && this.isNativeActivityEvent(event) ? receivedAt : null;
         if (activityAt !== null)
             this.noteNativeActivity(activityAt);
-        if (event?.stream === 'error') {
-            await this.updateNativeStatus('本次模型请求未完成，正在处理后续执行…');
+        if (event?.stream === 'error' || (event?.stream === 'lifecycle' && data.phase === 'error')) {
+            const reason = summarizeTransientAttemptError(this.pendingNativeAttemptError ?? data.error);
+            const prevModel = this.currentObservedModelDisplay();
+            const statusText = prevModel
+                ? `模型 ${prevModel} 遇到${reason}，正在重试或切换备用模型…`
+                : `本次模型请求遇到${reason}，正在重试或切换备用模型…`;
+            const progressLine = `⚠️ ${statusText}`;
+            const updatedProgress = this.captureProgressText(progressLine, `fallback:error:${this.nativeAttemptEpoch}`);
+            await this.updateNativeStatus(statusText, true);
+            if (updatedProgress && this.cardKit.cardMessageId) {
+                await this.throttledCardUpdate();
+            }
             this.scheduleNativeHeartbeat();
             return;
+        }
+        if (event?.stream === 'lifecycle' && data.phase === 'start') {
+            await emitFallbackSwitchUpdate();
         }
         if (event?.stream === 'item') {
             if (data.kind === 'preamble' && typeof data.progressText === 'string') {
