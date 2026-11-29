@@ -1,5 +1,6 @@
 // @ts-nocheck
 import * as markdown_style_1 from './markdown-style.js';
+import * as chart_elements_1 from './chart-elements.js';
 import * as tool_use_display_1 from './tool-use-display.js';
 import * as feedback_card_1 from '../feedback/card.js';
 /**
@@ -303,6 +304,7 @@ function buildCardContent(state, data = {}) {
                 footer: data.footer,
                 footerMetrics: data.footerMetrics,
                 feedback: data.feedback,
+                disableCharts: data.disableCharts,
             });
         case 'confirm':
             return buildConfirmCard(data.confirmData);
@@ -362,7 +364,7 @@ function buildStreamingCard(partialText, params = {}) {
     };
 }
 function buildCompleteCard(params) {
-    const { text, progressText, elapsedMs, isError, isIncomplete, reasoningText, reasoningElapsedMs, toolUseSteps, toolUseTitleSuffix, toolUseElapsedMs, showToolUse = true, isAborted, footer, footerMetrics, feedback, } = params;
+    const { text, progressText, elapsedMs, isError, isIncomplete, reasoningText, reasoningElapsedMs, toolUseSteps, toolUseTitleSuffix, toolUseElapsedMs, showToolUse = true, isAborted, footer, footerMetrics, feedback, disableCharts = false, } = params;
     const elements = [];
     if (showToolUse) {
         elements.push(buildToolUsePanel({
@@ -443,11 +445,11 @@ function buildCompleteCard(params) {
             ],
         });
     }
-    // Full text content
-    elements.push({
-        tag: 'markdown',
-        content: (0, markdown_style_1.optimizeMarkdownStyle)(text),
-    });
+    // Full text content (lifting valid ```vchart / ```feishu-chart blocks into CardKit 2.0 chart elements)
+    elements.push(...(0, chart_elements_1.buildMarkdownAndChartElements)(text, {
+        disableCharts: disableCharts === true,
+        optimizeMarkdown: (s) => (0, markdown_style_1.optimizeMarkdownStyle)(s),
+    }));
     // Footer meta-info: split into two lines for readability.
     // Line 1 (primary): status · elapsed · model
     // Line 2 (detail):  tokens · cache · context
@@ -483,7 +485,7 @@ function buildCompleteCard(params) {
     }
     // Use the answer text as the feed preview summary.
     // Strip markdown syntax so the preview reads as plain text.
-    const summaryText = text.replace(/[*_`#>[\]()~]/g, '').trim();
+    const summaryText = (0, chart_elements_1.stripVChartFencesForSummary)(text).replace(/[*_`#>[\]()~]/g, '').trim();
     const summary = summaryText ? { content: summaryText.slice(0, 120) } : undefined;
     return {
         config: { wide_screen_mode: true, update_multi: true, locales: ['zh_cn', 'en_us'], summary, ...(feedback?.turnId && feedback.portal?.enabled ? {enable_forward_interaction:true} : {}) },

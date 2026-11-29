@@ -14,6 +14,7 @@ import { threadScopedKey } from '../../channel/chat-queue';
 import { normalizeFeishuTarget, normalizeMessageId, resolveReceiveIdType } from '../../core/targets';
 import { runWithMessageUnavailableGuard } from '../../core/message-unavailable';
 import { optimizeMarkdownStyle } from '../../card/markdown-style';
+import { buildMarkdownAndChartElements, cardHasChartElements } from '../../card/chart-elements';
 import { buildMentionedCardContent, buildMentionedMessage } from '../inbound/mention';
 import { getSentinelStore } from '../inbound/sentinel-store';
 import { type NormalizeContext, type SentinelEntry, normalizeOutboundMentions } from './normalize-mentions';
@@ -378,8 +379,11 @@ export async function updateCardFeishu(params: {
  * @param text - The markdown text to render in the card.
  * @returns A card JSON object ready to be sent via {@link sendCardFeishu}.
  */
-export function buildMarkdownCard(text: string): Record<string, unknown> {
-  const optimizedText = optimizeMarkdownStyle(text);
+export function buildMarkdownCard(text: string, options: { disableCharts?: boolean } = {}): Record<string, unknown> {
+  const elements = buildMarkdownAndChartElements(text, {
+    disableCharts: options.disableCharts === true,
+    optimizeMarkdown: (s) => optimizeMarkdownStyle(s),
+  });
 
   return {
     schema: '2.0',
@@ -387,12 +391,7 @@ export function buildMarkdownCard(text: string): Record<string, unknown> {
       wide_screen_mode: true,
     },
     body: {
-      elements: [
-        {
-          tag: 'markdown',
-          content: optimizedText,
-        },
-      ],
+      elements,
     },
   };
 }
@@ -478,14 +477,28 @@ export async function sendMarkdownCardFeishu(params: {
 
   const card = buildMarkdownCard(cardText);
 
-  const result = await sendCardFeishu({
-    cfg,
-    to,
-    card,
-    replyToMessageId,
-    replyInThread,
-    accountId,
-  });
+  let result: FeishuSendResult;
+  try {
+    result = await sendCardFeishu({
+      cfg,
+      to,
+      card,
+      replyToMessageId,
+      replyInThread,
+      accountId,
+    });
+  } catch (err) {
+    if (!cardHasChartElements(card)) throw err;
+    sendLog.warn(`sendMarkdownCardFeishu with chart elements failed; retrying without charts: ${String(err)}`);
+    result = await sendCardFeishu({
+      cfg,
+      to,
+      card: buildMarkdownCard(cardText, { disableCharts: true }),
+      replyToMessageId,
+      replyInThread,
+      accountId,
+    });
+  }
   recordFeishuSendSentinels(normalized.resolvedAccountId, to, undefined, normalized.sentinels);
   return result;
 }

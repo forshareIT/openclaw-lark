@@ -195,6 +195,7 @@ function createFeishuReplyDispatcher(params) {
     // ---- dispatchFullyComplete flag (static mode) ----
     let dispatchFullyComplete = false;
     const pendingStaticFinalTexts = [];
+    const sentMediaUrls = new Set();
     // Terminal I/O stays covered by the dispatcher lease until awaited.
     let terminalIdlePromise;
     let deliveryErrorPromise = Promise.resolve();
@@ -278,8 +279,17 @@ function createFeishuReplyDispatcher(params) {
                 text = '';
             // A rejected candidate may also arrive as a block. The native item
             // subscription already carries commentary, including when card creation fails.
+            // However, OpenClaw >=2026.11 dispatches MEDIA:-bearing replies via direct
+            // block delivery even when block streaming is disabled and then deduplicates
+            // them out of the final payload; buffer both candidate text and media URLs
+            // so completionGuard can still gate them and onIdle delivers them cleanly.
             if (controller && feishuCfg?.bufferFinalUntilComplete !== false && meta?.kind === 'block') {
-                controller.noteBufferedBlockText(text);
+                if (payloadMediaUrls.length > 0) {
+                    await controller.noteBufferedBlockMediaCandidate(text, payloadMediaUrls);
+                }
+                else {
+                    controller.noteBufferedBlockText(text);
+                }
                 return;
             }
             // ---- Streaming card mode ----
@@ -411,8 +421,9 @@ function createFeishuReplyDispatcher(params) {
             }
             // ---- Static media delivery ----
             let mediaFailures = 0;
-            for (const mediaUrl of payloadMediaUrls) {
-                if (!mediaUrl?.trim())
+            for (const rawMediaUrl of payloadMediaUrls) {
+                const mediaUrl = typeof rawMediaUrl === 'string' ? rawMediaUrl.trim() : '';
+                if (!mediaUrl || sentMediaUrls.has(mediaUrl))
                     continue;
                 try {
                     log.info('deliver: sending media via static path', {
@@ -428,6 +439,7 @@ function createFeishuReplyDispatcher(params) {
                     });
                     if (!mediaResult?.messageId)
                         throw new Error('Media delivery returned no message ID');
+                    sentMediaUrls.add(mediaUrl);
                     if (meta?.kind === 'final')
                         controller?.markMediaDelivered(Boolean(mediaResult.warning));
                 }
@@ -479,12 +491,61 @@ function createFeishuReplyDispatcher(params) {
                     return;
                 }
                 if (controller) {
+                    if (!controller.cardMessageId && pendingStaticFinalTexts.length === 0) {
+                        const blockMediaText = controller.consumePendingBlockMediaText();
+                        if (blockMediaText)
+                            pendingStaticFinalTexts.push(blockMediaText);
+                    }
                     if (pendingStaticFinalTexts.length > 0) {
                         const finalText = controller.validateFinalDelivery(pendingStaticFinalTexts.splice(0).join('\n\n'));
                         if (finalText.trim()) {
                             for (const chunk of core.channel.text.chunkTextWithMode(finalText, textChunkLimit, chunkMode)) {
                                 await (0, send_1.sendMessageFeishu)({ cfg, to: chatId, text: chunk, replyToMessageId, replyInThread, accountId, threadId });
                             }
+                        }
+                    }
+                    const bufferedMediaUrls = controller.consumePendingBufferedMediaUrls();
+                    let bufferedMediaFailures = 0;
+                    for (const rawMediaUrl of bufferedMediaUrls) {
+                        const mediaUrl = typeof rawMediaUrl === 'string' ? rawMediaUrl.trim() : '';
+                        if (!mediaUrl || sentMediaUrls.has(mediaUrl))
+                            continue;
+                        if (isTerminated() || shouldSkip('onIdle.media'))
+                            break;
+                        try {
+                            log.info('onIdle: sending buffered media via static path', {
+                                mediaUrl: mediaUrl.slice(0, 80),
+                            });
+                            const mediaResult = await (0, deliver_1.sendMediaLark)({
+                                cfg,
+                                to: chatId,
+                                mediaUrl,
+                                accountId,
+                                replyToMessageId,
+                                replyInThread,
+                            });
+                            if (!mediaResult?.messageId)
+                                throw new Error('Media delivery returned no message ID');
+                            sentMediaUrls.add(mediaUrl);
+                            controller.markMediaDelivered(Boolean(mediaResult.warning));
+                        }
+                        catch (mediaErr) {
+                            if (staticGuard?.terminate('onIdle.media', mediaErr))
+                                break;
+                            bufferedMediaFailures += 1;
+                            log.error('onIdle: buffered media send failed', {
+                                error: String(mediaErr),
+                            });
+                        }
+                    }
+                    if (bufferedMediaFailures > 0) {
+                        if (controller.hasPendingFinalText()) {
+                            controller.appendMediaFailureNote(bufferedMediaFailures);
+                        }
+                        else {
+                            await controller.onError(new Error('附件发送失败。'), { kind: 'final' });
+                            typingCallbacks.onIdle?.();
+                            return;
                         }
                     }
                     await controller.onIdle();

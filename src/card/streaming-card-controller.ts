@@ -10,6 +10,7 @@ import * as lark_client_1 from '../core/lark-client.js';
 import * as shutdown_hooks_1 from '../core/shutdown-hooks.js';
 import * as send_1 from '../messaging/outbound/send.js';
 import * as builder_1 from './builder.js';
+import * as chart_elements_1 from './chart-elements.js';
 import * as card_error_1 from './card-error.js';
 import * as cardkit_1 from './cardkit.js';
 import * as flush_controller_1 from './flush-controller.js';
@@ -644,6 +645,8 @@ class StreamingCardController {
     completionGuard;
     completionGuardStatus = 'accepted';
     pendingFinalChunks = [];
+    pendingBlockMediaChunks = [];
+    pendingBufferedMediaUrls = [];
     pendingPreToolProgressText = '';
     sawNativePreambleInAttempt = false;
     mediaDeliverySummary = '';
@@ -779,6 +782,8 @@ class StreamingCardController {
         // Failed-attempt text is never a candidate for the next attempt.
         // Keep the observed tool timeline and commentary history intact.
         this.pendingFinalChunks = [];
+        this.pendingBlockMediaChunks = [];
+        this.pendingBufferedMediaUrls = [];
         this.pendingPreToolProgressText = '';
         this.sawNativePreambleInAttempt = false;
         this.text.accumulatedText = '';
@@ -1629,6 +1634,8 @@ class StreamingCardController {
             this.text.streamingPrefix = '';
             this.text.lastPartialText = '';
             this.pendingFinalChunks = [];
+            this.pendingBlockMediaChunks = [];
+            this.pendingBufferedMediaUrls = [];
             this.pendingPreToolProgressText = '';
             void this.updateNativeStatus(result.status === 'revising'
                 ? '正在继续核查…' : '正在结束本轮处理…').catch(() => {
@@ -1682,11 +1689,72 @@ class StreamingCardController {
         }
         return this.completionGuardStatus === 'incomplete' ? INCOMPLETE_REPLY_TEXT : text;
     }
+    async noteBufferedBlockMediaCandidate(rawText, mediaUrls = []) {
+        if (this.deps.bufferFinalUntilComplete !== true)
+            return;
+        if (!this.shouldProceed('noteBufferedBlockMediaCandidate'))
+            return;
+        this.pendingPreToolProgressText = '';
+        const raw = typeof rawText === 'string' ? rawText : '';
+        const split = (0, builder_1.splitReasoningText)(raw);
+        const candidate = (split.answerText ?? (0, builder_1.stripReasoningTags)(raw)).trim();
+        if (candidate && candidate !== reply_runtime_1.SILENT_REPLY_TOKEN) {
+            if (this.pendingBlockMediaChunks[this.pendingBlockMediaChunks.length - 1] !== candidate) {
+                this.pendingBlockMediaChunks.push(candidate);
+            }
+        }
+        for (const rawUrl of mediaUrls) {
+            const url = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+            if (url && !this.pendingBufferedMediaUrls.includes(url)) {
+                this.pendingBufferedMediaUrls.push(url);
+            }
+        }
+        if (candidate || this.pendingBufferedMediaUrls.length > 0) {
+            await this.ensureCardCreated();
+        }
+    }
+    hasPendingFinalText() {
+        return Boolean(
+            this.pendingFinalChunks.length > 0
+            || this.pendingBlockMediaChunks.length > 0
+            || this.text.completedText.trim()
+            || this.authorizationChallenges.size > 0
+        );
+    }
+    appendMediaFailureNote(failureCount) {
+        const note = failureCount > 1 ? `\n\n⚠️ 有 ${failureCount} 个附件上传或发送失败。` : '\n\n⚠️ 附件上传或发送失败。';
+        if (this.pendingFinalChunks.length > 0) {
+            this.pendingFinalChunks[this.pendingFinalChunks.length - 1] += note;
+        }
+        else if (this.pendingBlockMediaChunks.length > 0) {
+            this.pendingBlockMediaChunks[this.pendingBlockMediaChunks.length - 1] += note;
+        }
+        else if (this.text.completedText.trim()) {
+            this.text.completedText += note;
+        }
+    }
+    consumePendingBufferedMediaUrls() {
+        if (this.completionGuardStatus === 'revising' || this.completionGuardStatus === 'incomplete' || this.isTerminated) {
+            this.pendingBufferedMediaUrls = [];
+            return [];
+        }
+        const urls = this.pendingBufferedMediaUrls.slice();
+        this.pendingBufferedMediaUrls = [];
+        return urls;
+    }
+    consumePendingBlockMediaText() {
+        const text = this.pendingBlockMediaChunks.join('\n\n').trim();
+        this.pendingBlockMediaChunks = [];
+        return text;
+    }
     prepareFinalReply() {
         if (this.deps.bufferFinalUntilComplete !== true)
             return;
-        const candidate = this.pendingFinalChunks.join('\n\n').trim();
+        const finalCandidate = this.pendingFinalChunks.join('\n\n').trim();
+        const blockMediaCandidate = this.pendingBlockMediaChunks.join('\n\n').trim();
+        const candidate = finalCandidate || blockMediaCandidate;
         this.pendingFinalChunks = [];
+        this.pendingBlockMediaChunks = [];
         this.pendingPreToolProgressText = '';
         const text = candidate || this.authorizationChallenges.size ? this.validateFinalDelivery(candidate) : this.mediaDeliverySummary;
         this.text.completedText = text;
@@ -2325,6 +2393,7 @@ class StreamingCardController {
                     feedback: this.deps.feedback && feedbackReady
                         ? { turnId: this.deps.feedback.turnId, portal: this.deps.feedback.config.portal }
                         : undefined,
+                    disableCharts: !idleEffectiveCardId,
                 };
                 const updateFinalCard = async (card, source) => {
                     if (idleEffectiveCardId) {
@@ -2351,26 +2420,51 @@ class StreamingCardController {
                         accountId: this.deps.accountId,
                     });
                 };
+                let completeCard = (0, builder_1.buildCardContent)('complete', completeCardData);
                 try {
-                    const completeCard = (0, builder_1.buildCardContent)('complete', completeCardData);
                     await updateFinalCard(completeCard, 'complete');
                 }
-                catch (feedbackError) {
-                    if (!completeCardData.feedback)
-                        throw feedbackError;
-                    // Feedback is an enhancement, never a completion dependency.
-                    // If building feedback elements or Feishu rejecting a feedback
-                    // element fails, retry the exact final answer without the
-                    // feedback section so progress still collapses and the runtime
-                    // footer becomes visible.
-                    log.warn('final card update with feedback failed; retrying without feedback', {
-                        error: String(feedbackError),
-                    });
-                    const fallbackCard = (0, builder_1.buildCardContent)('complete', {
-                        ...completeCardData,
-                        feedback: undefined,
-                    });
-                    await updateFinalCard(fallbackCard, 'feedback_fallback');
+                catch (initialError) {
+                    const hadCharts = (0, chart_elements_1.cardHasChartElements)(completeCard);
+                    if (hadCharts) {
+                        log.warn('final card update with chart elements failed; retrying without charts', {
+                            error: String(initialError),
+                        });
+                        const noChartData = { ...completeCardData, disableCharts: true };
+                        const noChartCard = (0, builder_1.buildCardContent)('complete', noChartData);
+                        try {
+                            await updateFinalCard(noChartCard, 'chart_fallback');
+                        }
+                        catch (noChartError) {
+                            if (!noChartData.feedback)
+                                throw noChartError;
+                            log.warn('final card update with feedback failed after chart fallback; retrying without feedback', {
+                                error: String(noChartError),
+                            });
+                            const plainCard = (0, builder_1.buildCardContent)('complete', {
+                                ...noChartData,
+                                feedback: undefined,
+                            });
+                            await updateFinalCard(plainCard, 'feedback_fallback');
+                        }
+                    }
+                    else {
+                        if (!completeCardData.feedback)
+                            throw initialError;
+                        // Feedback is an enhancement, never a completion dependency.
+                        // If building feedback elements or Feishu rejecting a feedback
+                        // element fails, retry the exact final answer without the
+                        // feedback section so progress still collapses and the runtime
+                        // footer becomes visible.
+                        log.warn('final card update with feedback failed; retrying without feedback', {
+                            error: String(initialError),
+                        });
+                        const fallbackCard = (0, builder_1.buildCardContent)('complete', {
+                            ...completeCardData,
+                            feedback: undefined,
+                        });
+                        await updateFinalCard(fallbackCard, 'feedback_fallback');
+                    }
                 }
                 log.info('reply completed, card finalized', {
                     elapsedMs: this.elapsed(),
