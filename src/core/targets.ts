@@ -172,6 +172,8 @@ export function normalizeMessageId(messageId: string | undefined): string | unde
   return messageId;
 }
 
+export { isValidFeishuMessageId } from './feishu-message-id';
+
 // ---------------------------------------------------------------------------
 // Quick predicate
 // ---------------------------------------------------------------------------

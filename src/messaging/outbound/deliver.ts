@@ -14,6 +14,7 @@ import { getLarkAccount } from '../../core/accounts';
 import { LarkClient } from '../../core/lark-client';
 import { threadScopedKey } from '../../channel/chat-queue';
 import { normalizeFeishuTarget, resolveReceiveIdType } from '../../core/targets';
+import { isValidFeishuMessageId, normalizeFeishuMessageId as normalizeMessageId } from '../../core/feishu-message-id';
 import { parseFeishuCommentTarget } from '../../core/comment-target';
 import { optimizeMarkdownStyle } from '../../card/markdown-style';
 import { formatLarkError } from '../../core/api-error';
@@ -115,11 +116,18 @@ async function sendImMessage(params: {
 }): Promise<FeishuSendResult> {
   const { client, to, content, msgType, replyToMessageId, replyInThread } = params;
 
+  const normalizedReplyToId = normalizeMessageId(replyToMessageId?.trim() || undefined);
+  const safeReplyToMessageId =
+    normalizedReplyToId && isValidFeishuMessageId(normalizedReplyToId) ? normalizedReplyToId : undefined;
+  if (replyToMessageId && !safeReplyToMessageId) {
+    log.warn(`sendImMessage: ignoring non-Feishu replyToMessageId "${replyToMessageId}", falling back to create`);
+  }
+
   // --- Reply path ---
-  if (replyToMessageId) {
-    log.info(`replying to message ${replyToMessageId} ` + `(msg_type=${msgType}, thread=${replyInThread ?? false})`);
+  if (safeReplyToMessageId) {
+    log.info(`replying to message ${safeReplyToMessageId} ` + `(msg_type=${msgType}, thread=${replyInThread ?? false})`);
     const response = await client.im.message.reply({
-      path: { message_id: replyToMessageId },
+      path: { message_id: safeReplyToMessageId },
       data: { content, msg_type: msgType, reply_in_thread: replyInThread },
     });
 

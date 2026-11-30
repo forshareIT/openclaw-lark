@@ -21,6 +21,7 @@ import { resolveFeishuGroupToolPolicy } from '../messaging/inbound/policy';
 import { LarkClient } from '../core/lark-client';
 import { sendMessageFeishu } from '../messaging/outbound/send';
 import { looksLikeFeishuId, normalizeFeishuTarget } from '../core/targets';
+import { isValidFeishuMessageId, normalizeFeishuMessageId as normalizeMessageId } from '../core/feishu-message-id';
 import { triggerOnboarding } from '../tools/onboarding-auth';
 import { larkLogger } from '../core/lark-logger';
 import { FEISHU_CONFIG_JSON_SCHEMA } from '../core/config-schema';
@@ -262,6 +263,27 @@ export const feishuPlugin: ChannelPlugin<LarkAccount> = {
       currentMessageId: context.CurrentMessageId,
       hasRepliedRef,
     }),
+    resolveReplyTransport: ({ replyToId, threadId }: { replyToId?: string | null; threadId?: string | number | null }) => {
+      const normalizedThreadId =
+        threadId != null && String(threadId).trim() !== '' ? String(threadId).trim() : undefined;
+      const rawReplyToId = replyToId?.trim() || undefined;
+      const normalizedReplyToId = normalizeMessageId(rawReplyToId);
+      const validReplyToId =
+        normalizedReplyToId && isValidFeishuMessageId(normalizedReplyToId) ? normalizedReplyToId : undefined;
+      if (validReplyToId) {
+        return {
+          replyToId: validReplyToId,
+          ...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
+        };
+      }
+      const normalizedThreadAnchor = normalizeMessageId(normalizedThreadId);
+      const validThreadAnchor =
+        normalizedThreadAnchor && isValidFeishuMessageId(normalizedThreadAnchor) ? normalizedThreadAnchor : null;
+      return {
+        replyToId: validThreadAnchor,
+        ...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
+      };
+    },
   },
 
   // -------------------------------------------------------------------------

@@ -16,6 +16,8 @@ import type { ChannelOutboundAdapter } from 'openclaw/plugin-sdk/channel-send-re
 import { LarkClient } from '../../core/lark-client';
 import { larkLogger } from '../../core/lark-logger';
 import { parseFeishuRouteTarget } from '../../core/targets';
+import { isValidFeishuMessageId, normalizeFeishuMessageId as normalizeMessageId } from '../../core/feishu-message-id';
+import { resolveActiveController } from '../../card/streaming-card-controller';
 import { isCommentTarget } from '../../core/comment-target';
 import { isSyntheticTarget } from '../../core/synthetic-target';
 import type { FeishuSendResult } from '../types';
@@ -151,7 +153,7 @@ interface FeishuSendContext {
  * Mirrors the pattern used by Telegram (`resolveTelegramSendContext`) and
  * Slack (`sendSlackOutboundMessage`) to centralise parameter mapping.
  */
-function resolveFeishuSendContext(params: {
+export function resolveFeishuSendContext(params: {
   cfg: ClawdbotConfig;
   to: string;
   accountId?: string | null;
@@ -161,12 +163,39 @@ function resolveFeishuSendContext(params: {
   const routeTarget = parseFeishuRouteTarget(params.to);
   const explicitThreadId =
     params.threadId != null && String(params.threadId).trim() !== '' ? String(params.threadId).trim() : undefined;
-  const explicitReplyToId = params.replyToId?.trim() || undefined;
-  const replyToMessageId = explicitReplyToId ?? routeTarget.replyToMessageId;
-  const replyInThread = Boolean(explicitThreadId ?? routeTarget.threadId);
+  const effectiveThreadId = explicitThreadId ?? routeTarget.threadId;
 
-  if (!explicitReplyToId && routeTarget.replyToMessageId) {
+  const rawExplicitReplyToId = params.replyToId?.trim() || undefined;
+  const normalizedExplicitReplyToId = normalizeMessageId(rawExplicitReplyToId);
+  const validExplicitReplyToId =
+    normalizedExplicitReplyToId && isValidFeishuMessageId(normalizedExplicitReplyToId)
+      ? normalizedExplicitReplyToId
+      : undefined;
+  if (rawExplicitReplyToId && !validExplicitReplyToId) {
+    log.warn(
+      `ignoring non-Feishu replyToId "${rawExplicitReplyToId}" (falling back to route/thread anchor if valid)`,
+    );
+  }
+
+  const normalizedRouteReplyToId = normalizeMessageId(routeTarget.replyToMessageId);
+  const validRouteReplyToId =
+    normalizedRouteReplyToId && isValidFeishuMessageId(normalizedRouteReplyToId)
+      ? normalizedRouteReplyToId
+      : undefined;
+
+  const normalizedThreadAnchor = normalizeMessageId(effectiveThreadId);
+  const validThreadReplyAnchor =
+    normalizedThreadAnchor && isValidFeishuMessageId(normalizedThreadAnchor)
+      ? normalizedThreadAnchor
+      : undefined;
+
+  const replyToMessageId = validExplicitReplyToId ?? validRouteReplyToId ?? validThreadReplyAnchor;
+  const replyInThread = Boolean(effectiveThreadId);
+
+  if (!validExplicitReplyToId && validRouteReplyToId) {
     log.info('resolved reply target from encoded originating route');
+  } else if (!validExplicitReplyToId && !validRouteReplyToId && validThreadReplyAnchor) {
+    log.info(`resolved reply target from Feishu thread root ${validThreadReplyAnchor}`);
   }
 
   return {
@@ -174,9 +203,59 @@ function resolveFeishuSendContext(params: {
     to: routeTarget.target,
     replyToMessageId,
     replyInThread,
-    threadId: explicitThreadId,
+    threadId: effectiveThreadId,
     accountId: params.accountId ?? undefined,
   };
+}
+
+/**
+ * Decide whether a `reply_payload_sending` event carrying a `tool` summary
+ * payload should be cancelled for Feishu.
+ *
+ * Normal inbound Feishu turns own an active `StreamingCardController` that
+ * folds tool payloads into the card's collapsed tool-use panel. Background
+ * session events (`restart-resume`, `cron`, `subagent announce`) and static
+ * fallbacks have no active card controller; without suppression, verbose mode
+ * blasts raw `Exec` / `Read: /opt/tiger/...` bubbles directly into chats and
+ * leaks internal filesystem paths.
+ */
+export function shouldSuppressFeishuOutboundToolPayload(
+  event: {
+    kind?: string;
+    channel?: string;
+    sessionKey?: string;
+    runId?: string;
+    payload?: {
+      interactive?: unknown;
+      btw?: unknown;
+      audioAsVoice?: unknown;
+      mediaUrl?: string;
+      mediaUrls?: string[];
+      channelData?: Record<string, unknown>;
+    };
+  },
+  ctx?: { channelId?: string; sessionKey?: string; runId?: string },
+): boolean {
+  if (event?.kind !== 'tool') return false;
+  const channel = (event.channel ?? ctx?.channelId ?? '').trim().toLowerCase();
+  if (channel !== 'feishu') return false;
+
+  const payload = event.payload;
+  if (!payload) return true;
+  if (payload.interactive || payload.btw || payload.audioAsVoice) return false;
+  if (payload.mediaUrl || (Array.isArray(payload.mediaUrls) && payload.mediaUrls.length > 0)) return false;
+  const execApproval =
+    payload.channelData && typeof payload.channelData === 'object' && !Array.isArray(payload.channelData)
+      ? payload.channelData.execApproval
+      : undefined;
+  if (execApproval && typeof execApproval === 'object' && !Array.isArray(execApproval)) return false;
+
+  const activeController = resolveActiveController({
+    runId: event.runId ?? ctx?.runId,
+    sessionKey: event.sessionKey ?? ctx?.sessionKey,
+    channelId: 'feishu',
+  });
+  return !activeController;
 }
 
 // ---------------------------------------------------------------------------
