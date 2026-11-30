@@ -23,6 +23,7 @@ import { larkLogger } from '../../core/lark-logger';
 import { ticketElapsed } from '../../core/lark-ticket';
 import { createFeishuReplyDispatcher } from '../../card/reply-dispatcher';
 import {
+  type InboundQueueLane,
   buildQueueKey,
   isRecalledMessageOrTopic,
   registerActiveDispatcher,
@@ -30,7 +31,7 @@ import {
   unregisterActiveDispatcher,
 } from '../../channel/chat-queue';
 import { resolveToolUseDisplayConfigAsync } from '../../card/tool-use-config';
-import { isConversationStopIntent, isLikelyAbortText } from '../../channel/abort-detect';
+import { isConversationStopIntent, isExplicitSteerWithBody, isLikelyAbortText } from '../../channel/abort-detect';
 import { runWithBotPeerContext } from '../outbound/bot-peer-context';
 import { isCommentTarget } from '../../core/comment-target';
 import { SYNTHETIC_VC_CHAT_ID, isSyntheticTarget } from '../../core/synthetic-target';
@@ -410,6 +411,8 @@ export async function dispatchToAgent(params: {
   skipTyping?: boolean;
   /** The receiving bot's own open_id, used for self-identity injection. */
   botOpenId?: string;
+  /** Inbound queue lane chosen by event-handlers ('main' | 'control' | 'btw'). */
+  inboundQueueLane?: InboundQueueLane;
 }): Promise<void> {
   const topicReply =
     typeof params.topicReply === 'boolean'
@@ -641,13 +644,24 @@ export async function dispatchToAgent(params: {
   // 8. Dispatch: system command vs. normal message
   //    Comment targets always go to normal dispatch — system command
   //    delivery uses sendMessageFeishu which can't reach comment threads.
+  //    When `/steer <message>` (or `/tell <message>`) arrives while no main
+  //    turn is active (enqueued on the main lane), OpenClaw core strips the
+  //    command prefix and starts a normal agent turn; route authorized idle
+  //    steer turns through dispatchNormalMessage so they receive the full
+  //    Feishu streaming card and active-dispatcher lifecycle instead of raw
+  //    plain-text command delivery.
   const isCommand =
     !isCommentFlow && dc.core.channel.commands.isControlCommandMessage(params.ctx.content, params.accountScopedCfg);
+  const shouldDispatchIdleSteerAsNormal =
+    isCommand &&
+    params.commandAuthorized !== false &&
+    params.inboundQueueLane !== 'control' &&
+    isExplicitSteerWithBody(contentTrimmed);
 
   // Resolve per-group skill filter (per-group > default "*")
   const skillFilter = dc.isGroup ? (params.groupConfig?.skills ?? params.defaultGroupConfig?.skills) : undefined;
 
-  if (isCommand) {
+  if (isCommand && !shouldDispatchIdleSteerAsNormal) {
     await dispatchSystemCommand(dc, ctxPayload, params.replyToMessageId);
     // /new and /reset explicitly start a new session — clear pending history
     if (isBareNewOrReset && dc.isGroup && historyKey && params.chatHistories) {

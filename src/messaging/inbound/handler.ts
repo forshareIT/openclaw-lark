@@ -26,7 +26,7 @@ import { getLarkAccount } from '../../core/accounts';
 import { LarkClient } from '../../core/lark-client';
 import { larkLogger } from '../../core/lark-logger';
 import { ticketElapsed } from '../../core/lark-ticket';
-import { threadScopedKey } from '../../channel/chat-queue';
+import { type InboundQueueLane, threadScopedKey } from '../../channel/chat-queue';
 import { sendMessageFeishu } from '../outbound/send';
 import { parseMessageEvent } from './parse';
 import {
@@ -83,6 +83,8 @@ export async function handleFeishuMessage(params: {
   skipTyping?: boolean;
   /** Pre-resolved ordinary-group topic routing from the queue ingress. */
   topicRouting?: { enabled: boolean; topicId?: string };
+  /** Inbound queue lane chosen by event-handlers ('main' | 'control' | 'btw'). */
+  inboundQueueLane?: InboundQueueLane;
 }): Promise<void> {
   const {
     cfg,
@@ -96,6 +98,7 @@ export async function handleFeishuMessage(params: {
     cardActionGate,
     skipTyping,
     topicRouting,
+    inboundQueueLane,
   } = params;
 
   // 1. Account resolution
@@ -459,6 +462,7 @@ export async function handleFeishuMessage(params: {
       topicId,
       skipTyping,
       botOpenId,
+      inboundQueueLane,
     });
   } catch (err) {
     error(`feishu[${account.accountId}]: failed to dispatch message: ${String(err)}`);

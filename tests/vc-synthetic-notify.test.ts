@@ -70,6 +70,7 @@ vi.mock('../src/card/tool-use-trace-store', () => ({
 vi.mock('../src/channel/abort-detect', () => ({
   isLikelyAbortText: vi.fn(() => false),
   isConversationStopIntent: vi.fn(() => false),
+  isExplicitSteerWithBody: vi.fn(() => false),
 }))
 
 vi.mock('../src/messaging/outbound/deliver', () => ({

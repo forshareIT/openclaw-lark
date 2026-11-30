@@ -130,10 +130,10 @@ async function dispatchSystemCommand(dc: any, ctxPayload: any, replyToMessageId:
 }
 function isLifecycleSessionCommand(text: any) {
   if (!text) return false;
-  const match = text.trim().match(/^\/([^\s@]+)/);
+  const match = text.trim().match(/^\/([^\s@:]+)/);
   if (!match) return false;
   const command = match[1]?.toLowerCase();
-  return command === 'new' || command === 'reset';
+  return command === 'new' || command === 'reset' || command === 'steer' || command === 'tell';
 }
 
 export { dispatchPermissionNotification, dispatchSystemCommand };

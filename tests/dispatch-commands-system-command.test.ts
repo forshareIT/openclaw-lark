@@ -71,8 +71,8 @@ beforeEach(() => {
 });
 
 describe('dispatchSystemCommand', () => {
-  it.each(['/new', '/reset'])(
-    'suppresses tool detail deliveries for %s session lifecycle commands',
+  it.each(['/new', '/reset', '/steer 改查 RDS', '/tell 直接结论'])(
+    'suppresses tool detail deliveries for %s session/steer commands',
     async (command) => {
       dispatchReplyWithBufferedBlockDispatcherMock.mockImplementationOnce(
         async (params: {

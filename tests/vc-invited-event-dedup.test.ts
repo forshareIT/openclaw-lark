@@ -55,6 +55,7 @@ vi.mock('../src/channel/chat-queue', () => ({
 vi.mock('../src/channel/abort-detect', () => ({
   extractRawTextFromEvent: vi.fn(),
   isLikelyAbortText: vi.fn(() => false),
+  resolveInboundQueueLane: vi.fn(() => 'main'),
 }))
 
 vi.mock('../src/channel/interactive-dispatch', () => ({

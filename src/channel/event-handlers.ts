@@ -161,29 +161,34 @@ async function handleMessageEvent(ctx: any, data: any) {
       log(`feishu[${accountId}]: message ${msgId} expired, discarding`);
       return;
     }
-    // ---- Abort fast-path ----
+    // ---- Abort fast-path & inbound queue lane ----
     // If the message looks like an abort trigger and there is an active
     // reply dispatcher for this chat, fire abortCard() immediately
-    // (before the message enters the serial queue) so the streaming
-    // card is terminated without waiting for the current task.
-    const abortText = (0, abort_detect_1.extractRawTextFromEvent)(event);
-    if (abortText && (0, abort_detect_1.isLikelyAbortText)(abortText)) {
-      const queueKey = (0, chat_queue_1.buildQueueKey)(accountId, chatId, threadId);
-      if ((0, chat_queue_1.hasActiveTask)(queueKey)) {
-        const active = (0, chat_queue_1.getActiveDispatcher)(queueKey);
-        if (active) {
-          log(`feishu[${accountId}]: abort fast-path triggered for chat ${chatId} (text="${abortText}")`);
-          active.abortController?.abort();
-          active.abortCard().catch((err: any) => {
-            error(`feishu[${accountId}]: abort fast-path abortCard failed: ${String(err)}`);
-          });
-        }
+    // (before the message enters any queue) so the streaming card is
+    // terminated without waiting for the current task.
+    const rawText = (0, abort_detect_1.extractRawTextFromEvent)(event);
+    const mainQueueKey = (0, chat_queue_1.buildQueueKey)(accountId, chatId, threadId);
+    const hasActiveMainTask = (0, chat_queue_1.hasActiveTask)(mainQueueKey);
+    if (rawText && (0, abort_detect_1.isLikelyAbortText)(rawText) && hasActiveMainTask) {
+      const active = (0, chat_queue_1.getActiveDispatcher)(mainQueueKey);
+      if (active) {
+        log(`feishu[${accountId}]: abort fast-path triggered for chat ${chatId} (text="${rawText}")`);
+        active.abortController?.abort();
+        active.abortCard().catch((err: any) => {
+          error(`feishu[${accountId}]: abort fast-path abortCard failed: ${String(err)}`);
+        });
       }
     }
+    const inboundQueueLane = (0, abort_detect_1.resolveInboundQueueLane)({
+      rawText,
+      hasActiveMainTask,
+    });
     const { status } = (0, chat_queue_1.enqueueFeishuChatTask)({
       accountId,
       chatId,
       threadId,
+      lane: inboundQueueLane,
+      messageId: msgId !== 'unknown' ? msgId : undefined,
       task: async () => {
         try {
           if (
@@ -220,6 +225,7 @@ async function handleMessageEvent(ctx: any, data: any) {
                   enabled: Boolean(topicReply),
                   topicId: topicReply ? threadId : undefined,
                 },
+                inboundQueueLane,
               }),
           );
         } catch (err: any) {
@@ -227,7 +233,9 @@ async function handleMessageEvent(ctx: any, data: any) {
         }
       },
     });
-    log(`feishu[${accountId}]: message ${msgId} in chat ${chatId}${threadId ? ` thread ${threadId}` : ''} — ${status}`);
+    log(
+      `feishu[${accountId}]: message ${msgId} in chat ${chatId}${threadId ? ` thread ${threadId}` : ''}${inboundQueueLane !== 'main' ? ` lane ${inboundQueueLane}` : ''} — ${status}`,
+    );
   } catch (err: any) {
     error(`feishu[${accountId}]: error handling message: ${String(err)}`);
   }

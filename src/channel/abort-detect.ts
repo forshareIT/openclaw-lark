@@ -15,6 +15,7 @@
  */
 
 import type { FeishuMessageEvent } from '../messaging/types';
+import type { InboundQueueLane } from './chat-queue';
 
 // ---------------------------------------------------------------------------
 // Trigger word list (synced with OpenClaw core abort.ts)
@@ -192,23 +193,65 @@ export function isConversationStopIntent(text: string): boolean {
   return STOP_INTENT_PHRASES.some((p) => normalized.includes(p));
 }
 
+function extractTextFromPostPayload(parsed: unknown): string | undefined {
+  if (!parsed || typeof parsed !== 'object') return undefined;
+  const record = parsed as Record<string, unknown>;
+  const body =
+    Array.isArray(record.content_v2) || Array.isArray(record.content)
+      ? record
+      : ((record.zh_cn ?? record.en_us ?? record.ja_jp ?? Object.values(record).find((v) => v && typeof v === 'object')) as
+          | Record<string, unknown>
+          | undefined);
+  if (!body || typeof body !== 'object') return undefined;
+  const rawParagraphs =
+    Array.isArray(body.content_v2) && body.content_v2.length > 0
+      ? body.content_v2
+      : Array.isArray(body.content)
+        ? body.content
+        : undefined;
+  if (!rawParagraphs) return undefined;
+  const lines: string[] = [];
+  for (const paragraph of rawParagraphs) {
+    if (!Array.isArray(paragraph)) continue;
+    const parts: string[] = [];
+    for (const node of paragraph) {
+      if (!node || typeof node !== 'object') continue;
+      const elem = node as Record<string, unknown>;
+      if (elem.tag === 'at') continue;
+      if (typeof elem.text === 'string') {
+        parts.push(elem.text);
+      }
+    }
+    const line = parts.join('').replace(/@_user_\d+/g, '').trim();
+    if (line) lines.push(line);
+  }
+  const title = typeof body.title === 'string' ? body.title.replace(/@_user_\d+/g, '').trim() : '';
+  const combined = [title, ...lines].filter(Boolean).join('\n').trim();
+  return combined || undefined;
+}
+
 /**
  * Extract the raw text payload from a Feishu message event.
  *
- * Only handles `text` type messages.  The `message.content` field is a
- * JSON string like `{"text":"hello"}`.  Returns `undefined` for
- * non-text messages or parse failures.
+ * Handles `text` and `post` type messages. Returns `undefined` for
+ * other message types or parse failures.
  *
- * In group chats, bot mention placeholders (`@_user_N`) are stripped so
- * a message like `@Bot stop` is detected as `stop`.
+ * In group chats, bot mention placeholders (`@_user_N`) and post `at`
+ * nodes are stripped so a message like `@Bot /btw ...` or `@Bot stop`
+ * is detected as `/btw ...` or `stop`.
  */
 export function extractRawTextFromEvent(event: FeishuMessageEvent): string | undefined {
-  if (!event.message || event.message.message_type !== 'text') {
+  if (!event.message) return undefined;
+  const msgType = event.message.message_type;
+  if (msgType !== 'text' && msgType !== 'post') {
     return undefined;
   }
 
   try {
     const parsed = JSON.parse(event.message.content);
+    if (msgType === 'post') {
+      return extractTextFromPostPayload(parsed);
+    }
     let text: string | undefined = parsed?.text;
     if (typeof text !== 'string') return undefined;
 
@@ -219,4 +262,111 @@ export function extractRawTextFromEvent(event: FeishuMessageEvent): string | und
   } catch {
     return undefined;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound queue lane classification (aligned with OpenClaw 2026.11 core)
+// ---------------------------------------------------------------------------
+
+const BTW_COMMAND_RE = /^\/(?:btw|side)(?:@[^\s:]+)?(?::|\s|$)/i;
+const EXPLICIT_STEER_COMMAND_RE = /^\/(?:steer|tell)(?:@[^\s]+)?(?:\s+([\s\S]*))?$/i;
+const LEADING_SLASH_COMMAND_RE = /^\/([a-z0-9_-]+)(?:@[^\s:]+)?(?::|\s|$)/i;
+
+const CONTROL_LANE_SLASH_COMMANDS = new Set([
+  // Active-run control commands (aligned with Telegram active-run control lane)
+  'approve',
+  'queue',
+  'steer',
+  'tell',
+  'stop',
+  // Read-only inspection commands (aligned with Telegram read-only control lane)
+  'agents',
+  'commands',
+  'context',
+  'help',
+  'id',
+  'models',
+  'status',
+  'subagents',
+  'tasks',
+  'tools',
+  'whoami',
+  // Feishu plugin built-in read-only / i18n commands
+  'feishu',
+  'feishu_help',
+  'feishu_doctor',
+  'feishu_start',
+  'feishu_auth',
+  'feishu_onboarding',
+]);
+
+/**
+ * Matches `/btw` and `/side` side-question commands that run concurrently
+ * alongside an active turn without entering the main per-chat serial queue.
+ */
+export function isBtwCommandText(text: string): boolean {
+  if (!text) return false;
+  return BTW_COMMAND_RE.test(text.trim());
+}
+
+/**
+ * Parses `/steer <message>` and `/tell <message>` (matching OpenClaw core's
+ * `parseSteerMessage`). Returns the trimmed body (possibly empty) or `null`
+ * if the text is not a steer command.
+ */
+export function parseExplicitSteerBody(text: string): string | null {
+  if (!text) return null;
+  const match = text.trim().match(EXPLICIT_STEER_COMMAND_RE);
+  if (!match) return null;
+  return (match[1] ?? '').trim();
+}
+
+/**
+ * True when text is `/steer <non-empty message>` or `/tell <non-empty message>`.
+ */
+export function isExplicitSteerWithBody(text: string): boolean {
+  const body = parseExplicitSteerBody(text);
+  return body !== null && body.length > 0;
+}
+
+/**
+ * True when text is a control / read-only command or abort trigger that
+ * should use the `:control` lane rather than blocking behind an active turn.
+ */
+export function isControlLaneCommandText(text: string): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (isLikelyAbortText(trimmed)) return true;
+  const match = trimmed.match(LEADING_SLASH_COMMAND_RE);
+  if (!match) return false;
+  const command = match[1]?.toLowerCase();
+  return Boolean(command && CONTROL_LANE_SLASH_COMMANDS.has(command));
+}
+
+/**
+ * Resolve which per-chat queue lane an inbound message should use:
+ * - `'btw'`: `/btw` / `/side` — runs concurrently on its own `:btw:<msgId>` key.
+ * - `'control'`: active-run `/steer <msg>` (only when a main task is active),
+ *   bare `/steer`, `/stop` / abort triggers, `/approve`, `/queue`, and read-only
+ *   inspection commands (`/status`, `/models`, `/context`, `/help`, etc.) —
+ *   bypasses the blocked main turn via `:control`.
+ * - `'main'`: normal conversation turns, `/new`, `/reset`, and idle `/steer <msg>`
+ *   (when no main task is active, so Core starts a full normal streaming-card turn
+ *   on the main lane).
+ */
+export function resolveInboundQueueLane(params: {
+  rawText?: string;
+  hasActiveMainTask: boolean;
+}): InboundQueueLane {
+  const rawText = params.rawText?.trim();
+  if (!rawText) return 'main';
+  if (isBtwCommandText(rawText)) return 'btw';
+  if (isExplicitSteerWithBody(rawText)) {
+    return params.hasActiveMainTask ? 'control' : 'main';
+  }
+  if (isControlLaneCommandText(rawText)) {
+    return 'control';
+  }
+  return 'main';
 }

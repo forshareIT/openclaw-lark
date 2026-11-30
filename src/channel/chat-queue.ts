@@ -8,6 +8,7 @@
  */
 
 type QueueStatus = 'queued' | 'immediate';
+export type InboundQueueLane = 'main' | 'control' | 'btw';
 
 export interface ActiveDispatcherEntry {
   accountId?: string;
@@ -41,6 +42,24 @@ export function threadScopedKey(base: string, threadId?: string): string {
 
 export function buildQueueKey(accountId: string, chatId: string, threadId?: string): string {
   return threadScopedKey(`${accountId}:${chatId}`, threadId);
+}
+
+export function buildLaneQueueKey(params: {
+  accountId: string;
+  chatId: string;
+  threadId?: string;
+  lane?: InboundQueueLane;
+  messageId?: string;
+}): string {
+  const baseKey = buildQueueKey(params.accountId, params.chatId, params.threadId);
+  if (params.lane === 'btw') {
+    const id = params.messageId?.trim();
+    return id ? `${baseKey}:btw:${id}` : `${baseKey}:btw`;
+  }
+  if (params.lane === 'control') {
+    return `${baseKey}:control`;
+  }
+  return baseKey;
 }
 
 function recallKey(accountId: string, chatId: string, messageId: string): string {
@@ -138,10 +157,12 @@ export function enqueueFeishuChatTask(params: {
   accountId: string;
   chatId: string;
   threadId?: string;
+  lane?: InboundQueueLane;
+  messageId?: string;
   task: () => Promise<void>;
-}): { status: QueueStatus; promise: Promise<void> } {
-  const { accountId, chatId, threadId, task } = params;
-  const key = buildQueueKey(accountId, chatId, threadId);
+}): { status: QueueStatus; promise: Promise<void>; queueKey: string } {
+  const { accountId, chatId, threadId, lane, messageId, task } = params;
+  const key = buildLaneQueueKey({ accountId, chatId, threadId, lane, messageId });
   const prev = chatQueues.get(key) ?? Promise.resolve();
   const status: QueueStatus = chatQueues.has(key) ? 'queued' : 'immediate';
 
@@ -151,7 +172,7 @@ export function enqueueFeishuChatTask(params: {
     if (chatQueues.get(key) === taskPromise) chatQueues.delete(key);
   };
   taskPromise.then(cleanup, cleanup);
-  return { status, promise: taskPromise };
+  return { status, promise: taskPromise, queueKey: key };
 }
 
 export function _resetChatQueueState(): void {
