@@ -7,6 +7,8 @@ import { parseFeishuSessionScope } from "../src/core/feishu-message-id";
 import {
   evaluateFeishuReplyPayloadSending,
   feishuOutbound,
+  isBareCoreToolFailureWarning,
+  isSilentOutboundText,
   resolveFeishuSendContext,
   shouldSuppressFeishuOutboundToolPayload,
 } from "../src/messaging/outbound/outbound";
@@ -417,5 +419,105 @@ describe("in-place restart-interrupted card recovery", () => {
     } as any);
 
     expect(findRestartRecoveryCard({ sessionKey: sk })).toBeUndefined();
+  });
+});
+
+describe("outbound NO_REPLY and bare core tool-failure warning suppression (custom.14)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("classifies exact NO_REPLY and bare core tool-failure warnings without false positives", () => {
+    expect(isSilentOutboundText("NO_REPLY")).toBe(true);
+    expect(isSilentOutboundText("  NO_REPLY\n")).toBe(true);
+    expect(isSilentOutboundText("no_reply")).toBe(true);
+    expect(isSilentOutboundText("NO_REPLY with explanation")).toBe(false);
+
+    expect(isBareCoreToolFailureWarning("⚠️ Process failed")).toBe(true);
+    expect(isBareCoreToolFailureWarning("⚠️ Process failed (exit 1).")).toBe(true);
+    expect(isBareCoreToolFailureWarning("⚠️ Exec failed")).toBe(true);
+    expect(isBareCoreToolFailureWarning("⚠️ Exec timed out after 10s.")).toBe(true);
+    expect(isBareCoreToolFailureWarning("⚠️ Read blocked: invalid arguments")).toBe(true);
+
+    // Must NOT suppress real agent/model failures or multi-line user explanations
+    expect(isBareCoreToolFailureWarning("⚠️ Agent failed before reply: upstream timeout")).toBe(false);
+    expect(isBareCoreToolFailureWarning("⚠️ Model login failed on the gateway. Please try again.")).toBe(false);
+    expect(isBareCoreToolFailureWarning("⚠️ Process failed\n已定位原因：上游任务超时")).toBe(false);
+    expect(isBareCoreToolFailureWarning("当前进展：同步仍未完成")).toBe(false);
+  });
+
+  it("cancels NO_REPLY and bare non-card tool-failure warnings in reply_payload_sending hook", () => {
+    const sk = "agent:bill-sentinel:feishu:group:oc_group_1:thread:omt_thread_1";
+    expect(
+      evaluateFeishuReplyPayloadSending(
+        { kind: "final", channel: "feishu", sessionKey: sk, payload: { text: "NO_REPLY" } },
+        { channelId: "feishu", accountId: "bill-sentinel", conversationId: "chat:oc_group_1", sessionKey: sk },
+      ),
+    ).toEqual({ cancel: true, reason: "feishu_silent_reply_token_suppressed" });
+
+    expect(
+      evaluateFeishuReplyPayloadSending(
+        { kind: "final", channel: "feishu", sessionKey: sk, payload: { text: "⚠️ Process failed" } },
+        { channelId: "feishu", accountId: "bill-sentinel", conversationId: "chat:oc_group_1", sessionKey: sk },
+      ),
+    ).toEqual({ cancel: true, reason: "feishu_non_card_tool_failure_warning_suppressed" });
+
+    // Real agent failure notice passes through
+    expect(
+      evaluateFeishuReplyPayloadSending(
+        {
+          kind: "final",
+          channel: "feishu",
+          sessionKey: sk,
+          payload: { text: "⚠️ Agent failed before reply: gateway disconnected" },
+        },
+        { channelId: "feishu", accountId: "bill-sentinel", conversationId: "chat:oc_group_1", sessionKey: sk },
+      ),
+    ).toBeUndefined();
+  });
+
+  it("drops NO_REPLY and bare tool-failure warnings silently in sendText, sendMedia, and sendPayload", async () => {
+    const createMock = vi.fn();
+    const replyMock = vi.fn();
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: { im: { message: { create: createMock, reply: replyMock } } },
+    } as any);
+
+    const r1 = await feishuOutbound.sendText!({
+      cfg: dummyCfg,
+      to: "chat:oc_group_1",
+      text: "NO_REPLY",
+      accountId: "bill-sentinel",
+      threadId: "omt_1",
+    });
+    const r2 = await feishuOutbound.sendText!({
+      cfg: dummyCfg,
+      to: "chat:oc_group_1",
+      text: "⚠️ Process failed",
+      accountId: "bill-sentinel",
+      threadId: "omt_1",
+    });
+    const r3 = await feishuOutbound.sendPayload!({
+      cfg: dummyCfg,
+      to: "chat:oc_group_1",
+      payload: { text: "  NO_REPLY  " },
+      accountId: "bill-sentinel",
+      threadId: "omt_1",
+    });
+    const r4 = await feishuOutbound.sendMedia!({
+      cfg: dummyCfg,
+      to: "chat:oc_group_1",
+      text: "⚠️ Exec failed",
+      mediaUrl: undefined as any,
+      accountId: "bill-sentinel",
+      threadId: "omt_1",
+    });
+
+    expect(r1).toEqual({ channel: "feishu", messageId: "", chatId: "chat:oc_group_1" });
+    expect(r2).toEqual({ channel: "feishu", messageId: "", chatId: "chat:oc_group_1" });
+    expect(r3).toEqual({ channel: "feishu", messageId: "", chatId: "chat:oc_group_1" });
+    expect(r4).toEqual({ channel: "feishu", messageId: "", chatId: "chat:oc_group_1" });
+    expect(createMock).not.toHaveBeenCalled();
+    expect(replyMock).not.toHaveBeenCalled();
   });
 });

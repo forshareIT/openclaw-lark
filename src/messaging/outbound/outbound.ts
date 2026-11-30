@@ -279,12 +279,42 @@ export interface ReplyPayloadSendingDecision {
   reason?: string;
 }
 
+const SILENT_OUTBOUND_TOKEN_RE = /^NO_REPLY$/i;
+const BARE_CORE_TOOL_FAILURE_RE =
+  /^⚠️\s+(?:[^\n]{1,48}?\s+)?(?:Process|Exec|Bash|Read|Write|Edit|Apply Patch|Ls|Find|Grep)\b[^\n]{0,120}\b(?:failed|blocked|timed out)\b[^\n]{0,120}$/iu;
+
+/**
+ * True when outbound text is solely OpenClaw's internal silent reply token
+ * (`NO_REPLY`), which must never be posted to a Feishu chat or thread.
+ */
+export function isSilentOutboundText(text: string | undefined | null): boolean {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  return trimmed.length === 8 && SILENT_OUTBOUND_TOKEN_RE.test(trimmed);
+}
+
+/**
+ * True when outbound text is a bare single-line OpenClaw core tool-failure
+ * fallback warning (e.g. `⚠️ Process failed`, `⚠️ Exec timed out after 10s.`)
+ * synthesized when a background turn had no user-facing reply. Deliberately
+ * excludes agent/model/auth notices (`⚠️ Agent failed before reply: ...`,
+ * `⚠️ Model login failed ...`) and multi-line explanations.
+ */
+export function isBareCoreToolFailureWarning(text: string | undefined | null): boolean {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('\n')) return false;
+  return BARE_CORE_TOOL_FAILURE_RE.test(trimmed);
+}
+
 /**
  * Unified `reply_payload_sending` policy gate for Feishu:
  * 1. Block cross-scope diffusion (e.g., a group or thread session trying to
  *    route a reply to a DM `ou_*` or a different `oc_*` chat).
  * 2. Suppress raw non-card `tool` summary bubbles (`Exec`, `Read: /opt/tiger/...`).
- * 3. Record short-TTL route hints (sessionKey + threadId) so downstream
+ * 3. Suppress silent `NO_REPLY` tokens and bare non-card core tool-failure
+ *    fallback warnings (`⚠️ Process failed`, `⚠️ Exec failed`, etc.).
+ * 4. Record short-TTL route hints (sessionKey + threadId) so downstream
  *    `feishuOutbound` preserves strict thread isolation and can update an
  *    interrupted restart card in place.
  */
@@ -295,6 +325,7 @@ export function evaluateFeishuReplyPayloadSending(
     sessionKey?: string;
     runId?: string;
     payload?: {
+      text?: string;
       interactive?: unknown;
       btw?: unknown;
       audioAsVoice?: unknown;
@@ -340,7 +371,34 @@ export function evaluateFeishuReplyPayloadSending(
     return { cancel: true, reason: 'feishu_non_card_tool_payload_suppressed' };
   }
 
-  // 3. Record route hint for downstream outbound sendText/sendPayload
+  // 3. Silent token & bare non-card core tool-failure warning suppression
+  const payload = event?.payload;
+  const hasRichAttachment = Boolean(
+    payload?.mediaUrl ||
+      (Array.isArray(payload?.mediaUrls) && payload.mediaUrls.length > 0) ||
+      (payload?.channelData && typeof payload.channelData === 'object' && (payload.channelData as any).feishu?.card),
+  );
+  if (!hasRichAttachment && typeof payload?.text === 'string') {
+    if (isSilentOutboundText(payload.text)) {
+      log.info(`reply_payload_sending: suppressed silent NO_REPLY token (session=${sessionKey ?? '-'})`);
+      return { cancel: true, reason: 'feishu_silent_reply_token_suppressed' };
+    }
+    if (isBareCoreToolFailureWarning(payload.text)) {
+      const activeController = resolveActiveController({
+        runId: event.runId ?? ctx?.runId,
+        sessionKey,
+        channelId: 'feishu',
+      });
+      if (!activeController) {
+        log.info(
+          `reply_payload_sending: suppressed bare non-card core tool failure warning (session=${sessionKey ?? '-'})`,
+        );
+        return { cancel: true, reason: 'feishu_non_card_tool_failure_warning_suppressed' };
+      }
+    }
+  }
+
+  // 4. Record route hint for downstream outbound sendText/sendPayload
   if (sessionScope && (normalizedTarget || sessionScope.targetId)) {
     recordOutboundSessionRouteHint({
       accountId: ctx?.accountId,
@@ -436,6 +494,15 @@ export const feishuOutbound: ChannelOutboundAdapter = {
   sendText: async ({ cfg, to, text, accountId, replyToId, threadId }) => {
     log.info(`sendText: target=${to}, textLength=${text.length}`);
 
+    if (isSilentOutboundText(text)) {
+      log.info(`sendText: suppressing silent NO_REPLY token for target=${to}`);
+      return { channel: 'feishu', messageId: '', chatId: to };
+    }
+    if (isBareCoreToolFailureWarning(text)) {
+      log.info(`sendText: suppressing bare core tool failure warning for target=${to}`);
+      return { channel: 'feishu', messageId: '', chatId: to };
+    }
+
     // Synthetic targets (e.g. VC meeting-invited) have no real IM peer —
     // drop the send silently so the agent pipeline stays uniform without
     // producing unsolicited DMs. See core/synthetic-target.ts.
@@ -505,7 +572,13 @@ export const feishuOutbound: ChannelOutboundAdapter = {
         : undefined;
     const effectiveThreadInput = explicitThreadStr ?? routeHint?.threadId;
     const ctx = resolveFeishuSendContext({ cfg, to, accountId, replyToId, threadId: effectiveThreadInput });
-    const normalizedCaption = text ? applyOutboundMentions(text, ctx.to) : text;
+    const suppressText = isSilentOutboundText(text) || (!mediaUrl && isBareCoreToolFailureWarning(text));
+    if (!mediaUrl && suppressText) {
+      log.info(`sendMedia: suppressing non-user-facing text-only outbound payload for target=${to}`);
+      return { channel: 'feishu', messageId: '', chatId: to };
+    }
+    const effectiveText = suppressText ? '' : text;
+    const normalizedCaption = effectiveText ? applyOutboundMentions(effectiveText, ctx.to) : effectiveText;
 
     // Feishu media messages do not support inline captions — send text first.
     // Capture the result so the no-mediaUrl path can return it without re-sending.
@@ -542,20 +615,36 @@ export const feishuOutbound: ChannelOutboundAdapter = {
       return { channel: 'feishu', messageId: '', chatId: to };
     }
 
-    const ctx = resolveFeishuSendContext({ cfg, to, accountId, replyToId, threadId });
+    const rawRouteHint = peekOutboundSessionRouteHint({ accountId, targetId: to });
+    const explicitThreadStr =
+      threadId != null && String(threadId).trim() !== '' ? String(threadId).trim() : undefined;
+    const routeHint =
+      rawRouteHint && (!explicitThreadStr || !rawRouteHint.threadId || rawRouteHint.threadId === explicitThreadStr)
+        ? rawRouteHint
+        : undefined;
+    const effectiveThreadInput = explicitThreadStr ?? routeHint?.threadId;
+    const ctx = resolveFeishuSendContext({ cfg, to, accountId, replyToId, threadId: effectiveThreadInput });
 
     // --- channelData.feishu: card message support ---
     const feishuData = payload.channelData?.feishu as FeishuChannelData | undefined;
 
     // --- Resolve text + media from payload ---
-    const text = payload.text ?? '';
+    const rawText = payload.text ?? '';
     const mediaUrls = payload.mediaUrls?.length ? payload.mediaUrls : payload.mediaUrl ? [payload.mediaUrl] : [];
+    const suppressText =
+      isSilentOutboundText(rawText) || (!feishuData?.card && mediaUrls.length === 0 && isBareCoreToolFailureWarning(rawText));
+    const text = suppressText ? '' : rawText;
 
     log.info(
       `sendPayload: target=${to}, ` +
-        `textLength=${text.length}, mediaCount=${mediaUrls.length}, ` +
+        `textLength=${rawText.length}, mediaCount=${mediaUrls.length}, ` +
         `hasCard=${Boolean(feishuData?.card)}`,
     );
+
+    if (!feishuData?.card && mediaUrls.length === 0 && suppressText) {
+      log.info(`sendPayload: suppressing silent/bare-tool-warning payload for target=${to}`);
+      return { channel: 'feishu', messageId: '', chatId: to };
+    }
 
     // --- channelData.feishu.card: card message path ---
     // Feishu card messages are standalone (msg_type="interactive"), so

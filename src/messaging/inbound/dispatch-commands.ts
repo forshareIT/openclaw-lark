@@ -103,7 +103,7 @@ async function dispatchSystemCommand(dc: any, ctxPayload: any, replyToMessageId:
           return;
         }
         const text = payload.text?.trim() ?? '';
-        if (!text) return;
+        if (!text || text.toUpperCase() === 'NO_REPLY') return;
         await (0, send_1.sendMessageFeishu)({
           cfg: dc.accountScopedCfg,
           to: dc.ctx.chatId,
