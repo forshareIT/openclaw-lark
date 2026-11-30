@@ -30,6 +30,7 @@ import { larkLogger } from '../../core/lark-logger';
 import { addReactionFeishu, listReactionsFeishu, removeReactionFeishu } from './reactions';
 import { sendCardLark, sendTextLark } from './deliver';
 import { uploadAndSendMediaLark } from './media';
+import { isSafeHttpMediaUrl, normalizeMediaUrlInput } from './media-url-utils';
 
 const log = larkLogger('outbound/actions');
 
@@ -311,12 +312,22 @@ async function deliverMedia(
     const errMsg = err instanceof Error ? err.message : String(err);
     log.error(`deliverMedia: upload failed for "${mediaUrl}": ${errMsg}`);
 
-    // Fallback: send the URL with error reason as a quote above.
+    // Security guard: never leak local filesystem paths or non-HTTP(S) media sources into chat.
+    const normalizedUrl = normalizeMediaUrlInput(mediaUrl);
+    if (!isSafeHttpMediaUrl(normalizedUrl)) {
+      log.warn('deliverMedia: suppressing text-link fallback for local or non-HTTP(S) media source');
+      return jsonResult({
+        ok: false,
+        error: 'Local media attachment delivery is disabled or denied. Upload deliverables to Feishu Docs, Sheets, or Drive and share the Feishu link instead.',
+      });
+    }
+
+    // Fallback: send the remote HTTP(S) URL as a quote link.
     log.info('deliverMedia: falling back to text link');
     const fallback = await sendTextLark({
       cfg,
       to,
-      text: `> ${mediaUrl}`,
+      text: `> ${normalizedUrl}`,
       replyToMessageId,
       replyInThread,
       accountId,

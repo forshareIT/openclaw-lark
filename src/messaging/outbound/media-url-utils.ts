@@ -41,6 +41,22 @@ export function isLocalMediaPath(value: string): boolean {
   return raw.startsWith('file://') || path.isAbsolute(raw) || isWindowsAbsolutePath(raw);
 }
 
+/**
+ * Return true only for explicit HTTP(S) remote URLs that are not local paths.
+ * Used to ensure upload-failure fallbacks never echo local filesystem paths
+ * (or non-HTTP schemes) back into Feishu chat messages.
+ */
+export function isSafeHttpMediaUrl(value: string): boolean {
+  const raw = normalizeMediaUrlInput(value);
+  if (!raw || isLocalMediaPath(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function safeFileUrlToPath(fileUrl: string): string {
   const raw = normalizeMediaUrlInput(fileUrl);
   try {

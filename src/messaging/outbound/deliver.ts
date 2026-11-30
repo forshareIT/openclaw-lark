@@ -20,6 +20,7 @@ import { formatLarkError } from '../../core/api-error';
 import { larkLogger } from '../../core/lark-logger';
 import { getSentinelStore } from '../inbound/sentinel-store';
 import { uploadAndSendMediaLark } from './media';
+import { isSafeHttpMediaUrl, normalizeMediaUrlInput } from './media-url-utils';
 import { type NormalizeContext, type SentinelEntry, normalizeOutboundMentions } from './normalize-mentions';
 
 const log = larkLogger('outbound/deliver');
@@ -442,12 +443,19 @@ export async function sendMediaLark(params: SendMediaLarkParams): Promise<Feishu
     const errMsg = err instanceof Error ? err.message : String(err);
     log.error(`sendMediaLark failed for "${mediaUrl}": ${errMsg}`);
 
-    // Fallback: send the URL as a clickable text link.
-    log.info(`falling back to text link for "${mediaUrl}"`);
+    // Security guard: never leak local filesystem paths or non-HTTP(S) media sources into chat.
+    const normalizedUrl = normalizeMediaUrlInput(mediaUrl);
+    if (!isSafeHttpMediaUrl(normalizedUrl)) {
+      log.warn('sendMediaLark: suppressing text-link fallback for local or non-HTTP(S) media source');
+      throw err;
+    }
+
+    // Fallback: send the remote HTTP(S) URL as a clickable text link.
+    log.info(`falling back to text link for "${normalizedUrl}"`);
     const fallbackResult = await sendTextLark({
       cfg,
       to,
-      text: `\u{1F4CE} ${mediaUrl}`,
+      text: `\u{1F4CE} ${normalizedUrl}`,
       replyToMessageId,
       replyInThread,
       accountId,
@@ -456,7 +464,7 @@ export async function sendMediaLark(params: SendMediaLarkParams): Promise<Feishu
     return {
       ...fallbackResult,
       warning:
-        `Media upload failed for "${mediaUrl}" (${errMsg}). ` +
+        `Media upload failed for "${normalizedUrl}" (${errMsg}). ` +
         `A text link was sent instead. The user may need to open the link manually.`,
     };
   }
