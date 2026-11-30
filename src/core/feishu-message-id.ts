@@ -23,3 +23,62 @@ export function sanitizeFeishuMessageId(messageId: string | null | undefined): s
   const normalized = normalizeFeishuMessageId(messageId);
   return normalized && FEISHU_OPEN_MESSAGE_ID_RE.test(normalized) ? normalized : undefined;
 }
+
+export interface FeishuSessionScope {
+  kind: 'group' | 'direct';
+  targetId: string;
+  threadId?: string;
+}
+
+/**
+ * Extract the originating Feishu chat/DM and optional thread scope from an
+ * OpenClaw session key, e.g.:
+ *   - `agent:bill-sentinel:feishu:group:oc_xxx:thread:om_yyy`
+ *   - `agent:bill-sentinel:feishu:group:oc_xxx:sender:ou_zzz`
+ *   - `agent:bill-sentinel:feishu:direct:ou_zzz`
+ */
+export function parseFeishuSessionScope(sessionKey: string | null | undefined): FeishuSessionScope | undefined {
+  const raw = sessionKey?.trim();
+  if (!raw) return undefined;
+  const parts = raw.split(':');
+  const feishuIdx = parts.findIndex((p) => p.toLowerCase() === 'feishu');
+  if (feishuIdx < 0 || feishuIdx + 2 >= parts.length) return undefined;
+  const kindRaw = parts[feishuIdx + 1]?.toLowerCase();
+  const targetId = parts[feishuIdx + 2]?.trim();
+  if (!targetId) return undefined;
+  if (kindRaw !== 'group' && kindRaw !== 'direct' && kindRaw !== 'dm') return undefined;
+  const kind: 'group' | 'direct' = kindRaw === 'group' ? 'group' : 'direct';
+
+  let threadId: string | undefined;
+  for (let i = feishuIdx + 3; i + 1 < parts.length; i += 2) {
+    const seg = parts[i]?.toLowerCase();
+    if (seg === 'thread' || seg === 'topic') {
+      const val = parts[i + 1]?.trim();
+      if (val) threadId = val;
+      break;
+    }
+  }
+  return {
+    kind,
+    targetId,
+    ...(threadId ? { threadId } : {}),
+  };
+}
+
+export function stripFeishuTargetPrefix(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  let cur = trimmed.includes('#') ? trimmed.slice(0, trimmed.indexOf('#')).trim() : trimmed;
+  if (!cur) return null;
+  if (cur.toLowerCase().startsWith('feishu:')) {
+    cur = cur.slice('feishu:'.length).trim();
+    if (!cur) return null;
+  }
+  for (const prefix of ['chat:', 'user:', 'open_id:']) {
+    if (cur.toLowerCase().startsWith(prefix)) {
+      cur = cur.slice(prefix.length).trim();
+      return cur || null;
+    }
+  }
+  return cur;
+}

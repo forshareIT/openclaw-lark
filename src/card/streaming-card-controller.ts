@@ -8,6 +8,7 @@ import * as api_error_1 from '../core/api-error.js';
 import * as lark_logger_1 from '../core/lark-logger.js';
 import * as lark_client_1 from '../core/lark-client.js';
 import * as shutdown_hooks_1 from '../core/shutdown-hooks.js';
+import * as restart_card_recovery_1 from './restart-card-recovery.js';
 import * as send_1 from '../messaging/outbound/send.js';
 import * as builder_1 from './builder.js';
 import * as chart_elements_1 from './chart-elements.js';
@@ -1109,6 +1110,12 @@ class StreamingCardController {
                     void this.throttledCardUpdate();
                 }
             },
+        });
+        (0, restart_card_recovery_1.clearRestartRecoveryCard)({
+            sessionKey: deps.sessionKey,
+            accountId: deps.accountId,
+            chatId: deps.chatId,
+            threadId: deps.threadId ?? (deps.replyInThread ? deps.replyToMessageId : undefined),
         });
         registerActiveController(this);
     }
@@ -2523,10 +2530,11 @@ class StreamingCardController {
             sessionKey: this.deps.sessionKey,
         });
     }
-    async abortCard() {
+    async abortCard(opts?: { isRestartShutdown?: boolean }) {
         if (this.deliverySuppressed)
             return;
         try {
+            const isRestartShutdown = Boolean(opts?.isRestartShutdown || (0, restart_card_recovery_1.isGatewayRestartStopping)());
             this.captureToolUseElapsed();
             this.finalizePendingToolUse('abortCard');
             if (!this.transition('aborted', 'abortCard', 'abort'))
@@ -2539,8 +2547,11 @@ class StreamingCardController {
             const effectiveCardId = this.cardKit.cardKitCardId ?? this.cardKit.originalCardKitCardId;
             const elapsedMs = Date.now() - this.dispatchStartTime;
             const abortToolUseDisplay = this.computeToolUseDisplay();
+            const fallbackAbortText = isRestartShutdown
+                ? '服务正在重启更新，本次排查已中断并自动排队恢复，完成后将直接更新本卡片。'
+                : 'Aborted.';
             const terminalContent = prepareTerminalCardContent({
-                text: this.text.accumulatedText || 'Aborted.',
+                text: this.text.accumulatedText || fallbackAbortText,
                 reasoningText: this.reasoning.accumulatedReasoningText || undefined,
             }, this.imageResolver);
             const footerMetrics = this.needsFooterMetrics() ? await this.getFooterSessionMetrics() : undefined;
@@ -2560,7 +2571,7 @@ class StreamingCardController {
                     footerMetrics,
                 });
                 await this.closeStreamingAndUpdate(effectiveCardId, abortCardContent, 'abortCard');
-                log.info('abortCard completed', { effectiveCardId });
+                log.info('abortCard completed', { effectiveCardId, isRestartShutdown });
             }
             else if (this.cardKit.cardMessageId) {
                 // IM fallback: 卡片不是通过 CardKit 发的，用 im.message.patch 更新
@@ -2586,6 +2597,24 @@ class StreamingCardController {
                 });
                 log.info('abortCard completed (IM fallback)', {
                     messageId: this.cardKit.cardMessageId,
+                    isRestartShutdown,
+                });
+            }
+            if (isRestartShutdown && (effectiveCardId || this.cardKit.cardMessageId)) {
+                (0, restart_card_recovery_1.saveRestartRecoveryCard)({
+                    sessionKey: this.deps.sessionKey,
+                    accountId: this.deps.accountId,
+                    chatId: this.deps.chatId,
+                    threadId: this.deps.threadId ?? (this.deps.replyInThread ? this.deps.replyToMessageId : undefined),
+                    replyToMessageId: this.deps.replyToMessageId,
+                    replyInThread: Boolean(this.deps.replyInThread || this.deps.threadId),
+                    cardId: effectiveCardId ?? undefined,
+                    cardMessageId: this.cardKit.cardMessageId ?? undefined,
+                    sequence: this.cardKit.cardKitSequence,
+                    resolvedFooter: this.deps.resolvedFooter,
+                    sessionId: this.agentSessionId ?? undefined,
+                    createdAt: this.dispatchStartTime,
+                    abortedAt: Date.now(),
                 });
             }
         }
@@ -2633,7 +2662,7 @@ class StreamingCardController {
                         this.cardKit.cardKitCardId = cId;
                         this.cardKit.originalCardKitCardId = cId;
                         this.cardKit.cardKitSequence = 1;
-                        this.disposeShutdownHook = (0, shutdown_hooks_1.registerShutdownHook)(`streaming-card:${cId}`, () => this.abortCard());
+                        this.disposeShutdownHook = (0, shutdown_hooks_1.registerShutdownHook)(`streaming-card:${cId}`, () => this.abortCard({ isRestartShutdown: true }));
                         log.info('created CardKit entity', {
                             cardId: cId,
                             initialSequence: this.cardKit.cardKitSequence,

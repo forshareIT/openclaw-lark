@@ -106,6 +106,55 @@ function recordSentinelsForChat(
  * `msg_type`.  Replaces the former `replyPostMessage`, `createPostMessage`,
  * `replyInteractiveMessage` and `createInteractiveMessage` helpers.
  */
+const threadRootCache = new Map<string, { messageId: string; cachedAt: number }>();
+const THREAD_ROOT_CACHE_TTL_MS = 30 * 60 * 1000;
+
+export function _resetThreadRootCacheForTesting(): void {
+  threadRootCache.clear();
+}
+
+async function resolveFeishuThreadRootMessageId(
+  client: ReturnType<typeof LarkClient.fromCfg>['sdk'],
+  threadId: string | undefined,
+): Promise<string | undefined> {
+  const trimmed = threadId?.trim();
+  if (!trimmed) return undefined;
+  const normalized = normalizeMessageId(trimmed);
+  if (normalized && isValidFeishuMessageId(normalized)) {
+    return normalized;
+  }
+  if (!trimmed.startsWith('omt_')) return undefined;
+
+  const cached = threadRootCache.get(trimmed);
+  if (cached && Date.now() - cached.cachedAt <= THREAD_ROOT_CACHE_TTL_MS) {
+    return cached.messageId;
+  }
+
+  try {
+    const listFn = (client as any)?.im?.v1?.message?.list ?? (client as any)?.im?.message?.list;
+    if (typeof listFn !== 'function') return undefined;
+    const res = await listFn.call((client as any).im?.v1?.message ?? (client as any).im?.message, {
+      params: {
+        container_id_type: 'thread',
+        container_id: trimmed,
+        sort_type: 'ByCreateTimeAsc',
+        page_size: 1,
+      },
+    });
+    const items = res?.data?.items;
+    const rootId = Array.isArray(items) && items.length > 0 ? items[0]?.message_id : undefined;
+    const safeRoot = normalizeMessageId(typeof rootId === 'string' ? rootId : undefined);
+    if (safeRoot && isValidFeishuMessageId(safeRoot)) {
+      threadRootCache.set(trimmed, { messageId: safeRoot, cachedAt: Date.now() });
+      log.info(`resolved Feishu thread ${trimmed} root message_id=${safeRoot}`);
+      return safeRoot;
+    }
+  } catch (err) {
+    log.warn(`failed to resolve root message for thread ${trimmed}: ${String(err)}`);
+  }
+  return undefined;
+}
+
 async function sendImMessage(params: {
   client: ReturnType<typeof LarkClient.fromCfg>['sdk'];
   to: string;
@@ -113,14 +162,29 @@ async function sendImMessage(params: {
   msgType: 'post' | 'interactive';
   replyToMessageId?: string;
   replyInThread?: boolean;
+  threadId?: string;
 }): Promise<FeishuSendResult> {
-  const { client, to, content, msgType, replyToMessageId, replyInThread } = params;
+  const { client, to, content, msgType, replyToMessageId, replyInThread, threadId } = params;
 
   const normalizedReplyToId = normalizeMessageId(replyToMessageId?.trim() || undefined);
-  const safeReplyToMessageId =
+  let safeReplyToMessageId =
     normalizedReplyToId && isValidFeishuMessageId(normalizedReplyToId) ? normalizedReplyToId : undefined;
   if (replyToMessageId && !safeReplyToMessageId) {
-    log.warn(`sendImMessage: ignoring non-Feishu replyToMessageId "${replyToMessageId}", falling back to create`);
+    log.warn(`sendImMessage: ignoring non-Feishu replyToMessageId "${replyToMessageId}"`);
+  }
+
+  if (!safeReplyToMessageId && replyInThread && threadId) {
+    safeReplyToMessageId = await resolveFeishuThreadRootMessageId(client, threadId);
+  }
+
+  // HARD FAIL-CLOSED THREAD ISOLATION GUARD:
+  // Never fall back to im.message.create(chat_id) when replyInThread is true,
+  // which would broadcast thread-scoped replies into the main group chat and
+  // create stray top-level topics visible to all group members.
+  if (replyInThread && !safeReplyToMessageId) {
+    throw new Error(
+      `Refusing to broadcast thread-scoped Feishu message to main chat "${to}" without a valid om_* reply/thread anchor (replyToMessageId=${replyToMessageId ?? 'none'}, threadId=${threadId ?? 'none'}).`,
+    );
   }
 
   // --- Reply path ---
@@ -278,7 +342,7 @@ export async function sendTextLark(params: SendTextLarkParams): Promise<FeishuSe
   if (card) {
     const version = card.schema === '2.0' ? 'v2' : 'v1';
     log.info(`detected ${version} card JSON in text (target=${to}), routing to sendCardLark`);
-    return sendCardLark({ cfg, to, card, replyToMessageId, replyInThread, accountId });
+    return sendCardLark({ cfg, to, card, replyToMessageId, replyInThread, threadId, accountId });
   }
 
   log.info(`sendTextLark: target=${to}, textLength=${text.length}`);
@@ -286,7 +350,7 @@ export async function sendTextLark(params: SendTextLarkParams): Promise<FeishuSe
   const prepared = await prepareTextForLark(cfg, text, to, accountId);
   const content = buildPostContent(prepared.text);
 
-  const result = await sendImMessage({ client, to, content, msgType: 'post', replyToMessageId, replyInThread });
+  const result = await sendImMessage({ client, to, content, msgType: 'post', replyToMessageId, replyInThread, threadId });
   recordSentinelsForChat(prepared.resolvedAccountId, to, threadId, prepared.sentinels);
   return result;
 }
@@ -317,6 +381,8 @@ export interface SendCardLarkParams {
   replyToMessageId?: string;
   /** When true, the reply appears in the thread instead of main chat. */
   replyInThread?: boolean;
+  /** Thread identifier for thread-scoped fail-closed isolation. */
+  threadId?: string;
   /** Optional account identifier for multi-account setups. */
   accountId?: string;
 }
@@ -357,7 +423,7 @@ export interface SendCardLarkParams {
  * ```
  */
 export async function sendCardLark(params: SendCardLarkParams): Promise<FeishuSendResult> {
-  const { cfg, to, card, replyToMessageId, replyInThread, accountId } = params;
+  const { cfg, to, card, replyToMessageId, replyInThread, threadId, accountId } = params;
 
   const version = card.schema === '2.0' ? 'v2' : 'v1';
   log.info(`sendCardLark: target=${to}, cardVersion=${version}`);

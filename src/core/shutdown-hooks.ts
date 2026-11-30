@@ -1,3 +1,4 @@
+import { markGatewayStopping } from '../card/restart-card-recovery';
 // SPDX-License-Identifier: MIT
 
 /**
@@ -40,6 +41,7 @@ export async function drainShutdownHooks(opts?: {
   deadlineMs?: number;
   log?: (...args: unknown[]) => void;
 }): Promise<void> {
+  markGatewayStopping();
   if (hooks.size === 0) return;
 
   const log = opts?.log;

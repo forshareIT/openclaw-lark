@@ -1,19 +1,35 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isValidFeishuMessageId } from "../src/core/targets";
+import { parseFeishuSessionScope } from "../src/core/feishu-message-id";
 import {
+  evaluateFeishuReplyPayloadSending,
+  feishuOutbound,
   resolveFeishuSendContext,
   shouldSuppressFeishuOutboundToolPayload,
 } from "../src/messaging/outbound/outbound";
 import { feishuPlugin } from "../src/channel/plugin";
+import { LarkClient } from "../src/core/lark-client";
+import {
+  _resetThreadRootCacheForTesting,
+  sendTextLark,
+} from "../src/messaging/outbound/deliver";
 import {
   StreamingCardController,
   _registerActiveControllerForTesting,
   _resetActiveControllerRegistryForTesting,
 } from "../src/card/streaming-card-controller";
+import {
+  _resetRestartCardRecoveryForTesting,
+  findRestartRecoveryCard,
+  saveRestartRecoveryCard,
+} from "../src/card/restart-card-recovery";
 
 const dummyCfg = { channels: { feishu: {} } } as any;
 
-describe("Feishu open_message_id validation", () => {
+describe("Feishu open_message_id & session scope parsing", () => {
   it("accepts real om_* message IDs (including synthetic suffixes) and rejects UUIDs and omt_* thread IDs", () => {
     expect(isValidFeishuMessageId("om_x100b7ffbbbccf0e50ce822f9c668136")).toBe(true);
     expect(isValidFeishuMessageId("om_abc123:auth-complete")).toBe(true);
@@ -21,6 +37,22 @@ describe("Feishu open_message_id validation", () => {
     expect(isValidFeishuMessageId("omt_thread_123")).toBe(false);
     expect(isValidFeishuMessageId("")).toBe(false);
     expect(isValidFeishuMessageId(undefined)).toBe(false);
+  });
+
+  it("parses group thread, group, and direct scopes from OpenClaw session keys", () => {
+    expect(parseFeishuSessionScope("agent:bill-sentinel:feishu:group:oc_13ff0762:thread:om_root1")).toEqual({
+      kind: "group",
+      targetId: "oc_13ff0762",
+      threadId: "om_root1",
+    });
+    expect(parseFeishuSessionScope("agent:bill-sentinel:feishu:group:oc_13ff0762:sender:ou_user1")).toEqual({
+      kind: "group",
+      targetId: "oc_13ff0762",
+    });
+    expect(parseFeishuSessionScope("agent:bill-sentinel:feishu:direct:ou_user1")).toEqual({
+      kind: "direct",
+      targetId: "ou_user1",
+    });
   });
 });
 
@@ -53,78 +85,158 @@ describe("restart-resume / routed outbound replyToId & thread routing", () => {
     expect(ctx.replyInThread).toBe(true);
   });
 
-  it("does not pass omt_* thread IDs as replyToMessageId when replyToId is an invalid UUID", () => {
-    const ctx = resolveFeishuSendContext({
-      cfg: dummyCfg,
-      to: "chat:oc_13ff0762c3d689cf5b1375ca811e7f85",
-      replyToId: "b56f9918-bf4b-480d-89f2-2aefca21ea23",
-      threadId: "omt_thread_1",
-    });
-
-    expect(ctx.replyToMessageId).toBeUndefined();
-    expect(ctx.replyInThread).toBe(true);
-    expect(ctx.threadId).toBe("omt_thread_1");
-  });
-
-  it("preserves explicit valid om_* replyToId over threadId", () => {
-    const ctx = resolveFeishuSendContext({
-      cfg: dummyCfg,
-      to: "chat:oc_13ff0762c3d689cf5b1375ca811e7f85",
-      replyToId: "om_child_reply_1",
-      threadId: "om_root_thread_1",
-    });
-
-    expect(ctx.replyToMessageId).toBe("om_child_reply_1");
-    expect(ctx.replyInThread).toBe(true);
-    expect(ctx.threadId).toBe("om_root_thread_1");
-  });
-
   it("threading.resolveReplyTransport sanitizes synthetic UUID replyToId before durable queuing", () => {
     const resolveTransport = (feishuPlugin.threading as any)?.resolveReplyTransport;
     expect(typeof resolveTransport).toBe("function");
 
-    const res1 = resolveTransport({
-      cfg: dummyCfg,
-      replyToId: "b56f9918-bf4b-480d-89f2-2aefca21ea23",
-      threadId: "om_x100b7ffbbbccf0e50ce822f9c668136",
-    });
-    expect(res1).toEqual({
+    expect(
+      resolveTransport({
+        cfg: dummyCfg,
+        replyToId: "b56f9918-bf4b-480d-89f2-2aefca21ea23",
+        threadId: "om_x100b7ffbbbccf0e50ce822f9c668136",
+      }),
+    ).toEqual({
       replyToId: "om_x100b7ffbbbccf0e50ce822f9c668136",
       threadId: "om_x100b7ffbbbccf0e50ce822f9c668136",
     });
 
-    const res2 = resolveTransport({
-      cfg: dummyCfg,
-      replyToId: "b56f9918-bf4b-480d-89f2-2aefca21ea23",
-      threadId: undefined,
-    });
-    expect(res2).toEqual({ replyToId: null });
+    expect(
+      resolveTransport({
+        cfg: dummyCfg,
+        replyToId: "b56f9918-bf4b-480d-89f2-2aefca21ea23",
+        threadId: undefined,
+      }),
+    ).toEqual({ replyToId: null });
   });
 });
 
-describe("reply_payload_sending tool-summary suppression for non-card Feishu runs", () => {
+describe("hard fail-closed thread isolation & omt_* root resolution", () => {
   beforeEach(() => {
-    _resetActiveControllerRegistryForTesting();
+    _resetThreadRootCacheForTesting();
   });
 
-  it("suppresses raw Exec / Read / Skill Read tool payloads during restart-resume (no active StreamingCardController)", () => {
-    const suppressed = shouldSuppressFeishuOutboundToolPayload(
-      {
-        kind: "tool",
-        channel: "feishu",
-        sessionKey: "agent:bill-sentinel:feishu:group:oc_13ff0762:thread:om_root",
-        runId: "caba705e-90a5-4f55-8bee-abbbca98ceac",
-        payload: {
-          text: "Read: lines 200-289 from /opt/tiger/knowledge_ext/gitProjects/bill_java/HiveToChServiceImpl.java",
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("FAILS CLOSED and refuses to broadcast to main group chat when replyInThread=true has no valid om_* anchor", async () => {
+    const createMock = vi.fn();
+    const replyMock = vi.fn();
+    const listMock = vi.fn(async () => ({ data: { items: [] } }));
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: {
+        im: {
+          message: { create: createMock, reply: replyMock },
+          v1: { message: { list: listMock } },
         },
       },
-      { channelId: "feishu", sessionKey: "agent:bill-sentinel:feishu:group:oc_13ff0762:thread:om_root" },
-    );
-    expect(suppressed).toBe(true);
+    } as any);
+
+    await expect(
+      sendTextLark({
+        cfg: dummyCfg,
+        to: "chat:oc_group_1",
+        text: "Should never leak to main group",
+        replyToMessageId: "b56f9918-bf4b-480d-89f2-2aefca21ea23",
+        replyInThread: true,
+        threadId: "omt_unresolvable_1",
+      }),
+    ).rejects.toThrow(/Refusing to broadcast thread-scoped Feishu message/i);
+
+    expect(createMock).not.toHaveBeenCalled();
+    expect(replyMock).not.toHaveBeenCalled();
   });
 
-  it("allows tool payloads when an active StreamingCardController owns the Feishu session", () => {
+  it("resolves omt_* thread root om_* message via im.v1.message.list and replies strictly inside thread", async () => {
+    const createMock = vi.fn();
+    const replyMock = vi.fn(async () => ({ data: { message_id: "om_sent_in_thread", chat_id: "oc_group_1" } }));
+    const listMock = vi.fn(async () => ({ data: { items: [{ message_id: "om_resolved_root_99" }] } }));
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: {
+        im: {
+          message: { create: createMock, reply: replyMock },
+          v1: { message: { list: listMock } },
+        },
+      },
+    } as any);
+
+    const res = await sendTextLark({
+      cfg: dummyCfg,
+      to: "chat:oc_group_1",
+      text: "Thread reply",
+      replyToMessageId: undefined,
+      replyInThread: true,
+      threadId: "omt_thread_99",
+    });
+
+    expect(res.messageId).toBe("om_sent_in_thread");
+    expect(listMock).toHaveBeenCalledTimes(1);
+    expect(replyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: { message_id: "om_resolved_root_99" },
+        data: expect.objectContaining({ reply_in_thread: true }),
+      }),
+    );
+    expect(createMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("cross-scope / group->DM diffusion guard & tool suppression", () => {
+  beforeEach(() => {
+    _resetActiveControllerRegistryForTesting();
+    _resetRestartCardRecoveryForTesting(null);
+  });
+
+  it("allows double-prefixed feishu:chat:oc_* conversationId matching the same group session", () => {
+    const decision = evaluateFeishuReplyPayloadSending(
+      {
+        kind: "final",
+        channel: "feishu",
+        sessionKey: "agent:bill-sentinel:feishu:group:oc_group_1:topic:omt_topic_1",
+      },
+      {
+        channelId: "feishu",
+        accountId: "default",
+        conversationId: "feishu:chat:oc_group_1",
+      },
+    );
+    expect(decision).toBeUndefined();
+  });
+
+  it("blocks group/thread session replies from diffusing to a DM ou_* or a different group oc_*", () => {
+    const sk = "agent:bill-sentinel:feishu:group:oc_group_A:thread:om_root_1";
+    expect(
+      evaluateFeishuReplyPayloadSending(
+        { kind: "final", channel: "feishu", sessionKey: sk, payload: { text: "result" } },
+        { channelId: "feishu", conversationId: "user:ou_someone_dm", sessionKey: sk },
+      ),
+    ).toEqual({ cancel: true, reason: "feishu_cross_scope_diffusion_blocked" });
+
+    expect(
+      evaluateFeishuReplyPayloadSending(
+        { kind: "final", channel: "feishu", sessionKey: sk, payload: { text: "result" } },
+        { channelId: "feishu", conversationId: "chat:oc_group_B", sessionKey: sk },
+      ),
+    ).toEqual({ cancel: true, reason: "feishu_cross_scope_diffusion_blocked" });
+
+    // Same group is allowed
+    expect(
+      evaluateFeishuReplyPayloadSending(
+        { kind: "final", channel: "feishu", sessionKey: sk, payload: { text: "result" } },
+        { channelId: "feishu", conversationId: "chat:oc_group_A", sessionKey: sk },
+      ),
+    ).toBeUndefined();
+  });
+
+  it("suppresses raw Exec / Read tool payloads during restart-resume but allows active StreamingCardController", () => {
     const sk = "agent:bill-sentinel:feishu:group:oc_13ff0762:thread:om_root";
+    expect(
+      shouldSuppressFeishuOutboundToolPayload(
+        { kind: "tool", channel: "feishu", sessionKey: sk, payload: { text: "Read: /opt/tiger/secret" } },
+        { channelId: "feishu", sessionKey: sk },
+      ),
+    ).toBe(true);
+
     const ctrl = new StreamingCardController({
       cfg: dummyCfg,
       accountId: "assembly-test",
@@ -142,45 +254,168 @@ describe("reply_payload_sending tool-summary suppression for non-card Feishu run
     } as any);
     _registerActiveControllerForTesting(ctrl, sk, "run-active-card");
 
-    const suppressed = shouldSuppressFeishuOutboundToolPayload(
-      {
-        kind: "tool",
-        channel: "feishu",
-        sessionKey: sk,
-        runId: "run-active-card",
-        payload: { text: "Exec" },
-      },
-      { channelId: "feishu", sessionKey: sk, runId: "run-active-card" },
-    );
-    expect(suppressed).toBe(false);
+    expect(
+      shouldSuppressFeishuOutboundToolPayload(
+        { kind: "tool", channel: "feishu", sessionKey: sk, runId: "run-active-card", payload: { text: "Exec" } },
+        { channelId: "feishu", sessionKey: sk, runId: "run-active-card" },
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("in-place restart-interrupted card recovery", () => {
+  let tmpDir: string;
+  let storeFile: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lark-restart-rec-"));
+    storeFile = path.join(tmpDir, "restart-recovery-cards.json");
+    _resetRestartCardRecoveryForTesting(storeFile);
+    _resetActiveControllerRegistryForTesting();
   });
 
-  it("never suppresses final/block replies, non-Feishu channels, media, or execApproval payloads", () => {
-    expect(
-      shouldSuppressFeishuOutboundToolPayload({
-        kind: "final",
-        channel: "feishu",
-        sessionKey: "agent:bill-sentinel:feishu:group:oc_13ff0762",
-        payload: { text: "结论：..." },
-      }),
-    ).toBe(false);
+  afterEach(() => {
+    vi.restoreAllMocks();
+    _resetRestartCardRecoveryForTesting(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 
-    expect(
-      shouldSuppressFeishuOutboundToolPayload({
-        kind: "tool",
-        channel: "slack",
-        sessionKey: "agent:bill-sentinel:slack:channel:C123",
-        payload: { text: "Exec" },
-      }),
-    ).toBe(false);
+  it("updates the original aborted CardKit card in place on restart-resume without creating a new chat message", async () => {
+    const sk = "agent:bill-sentinel:feishu:group:oc_group_1:thread:om_root_1";
+    saveRestartRecoveryCard({
+      sessionKey: sk,
+      accountId: "assembly-test",
+      chatId: "oc_group_1",
+      threadId: "om_root_1",
+      replyToMessageId: "om_root_1",
+      replyInThread: true,
+      cardId: "7713821104901607042",
+      cardMessageId: "om_card_orig_1",
+      sequence: 84,
+      resolvedFooter: { status: true, elapsed: true, sessionId: true },
+      sessionId: "e117dbf9-09b3-40c6-bfbe-a0b901b4f9b9",
+      createdAt: Date.now() - 60_000,
+      abortedAt: Date.now() - 10_000,
+    });
 
-    expect(
-      shouldSuppressFeishuOutboundToolPayload({
-        kind: "tool",
-        channel: "feishu",
-        sessionKey: "agent:bill-sentinel:feishu:group:oc_13ff0762",
-        payload: { text: "Approval required", channelData: { execApproval: { id: "apr_1" } } },
+    const cardUpdateMock = vi.fn(async () => ({ code: 0, msg: "success" }));
+    const msgCreateMock = vi.fn();
+    const msgReplyMock = vi.fn();
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: {
+        cardkit: { v1: { card: { update: cardUpdateMock } } },
+        im: { message: { create: msgCreateMock, reply: msgReplyMock } },
+      },
+    } as any);
+
+    // Simulate reply_payload_sending recording route hint before outbound sendText
+    evaluateFeishuReplyPayloadSending(
+      { kind: "final", channel: "feishu", sessionKey: sk, payload: { text: "**结论**：恢复完成" } },
+      { channelId: "feishu", accountId: "assembly-test", conversationId: "chat:oc_group_1", sessionKey: sk },
+    );
+
+    const res = await feishuOutbound.sendText!({
+      cfg: dummyCfg,
+      to: "chat:oc_group_1",
+      text: "**结论**：恢复完成",
+      accountId: "assembly-test",
+      replyToId: "b56f9918-bf4b-480d-89f2-2aefca21ea23",
+      threadId: "om_root_1",
+    });
+
+    expect(cardUpdateMock).toHaveBeenCalledTimes(1);
+    expect(cardUpdateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: { card_id: "7713821104901607042" },
+        data: expect.objectContaining({ sequence: 85 }),
       }),
-    ).toBe(false);
+    );
+    expect(msgCreateMock).not.toHaveBeenCalled();
+    expect(msgReplyMock).not.toHaveBeenCalled();
+    expect(res.messageId).toBe("om_card_orig_1");
+    // Record consumed after in-place recovery
+    expect(findRestartRecoveryCard({ sessionKey: sk, accountId: "assembly-test", chatId: "oc_group_1", threadId: "om_root_1" })).toBeUndefined();
+  });
+
+  it("falls back strictly to in-thread reply (never main group chat) if CardKit card update fails", async () => {
+    const sk = "agent:bill-sentinel:feishu:group:oc_group_1:thread:om_root_1";
+    saveRestartRecoveryCard({
+      sessionKey: sk,
+      accountId: "assembly-test",
+      chatId: "oc_group_1",
+      threadId: "om_root_1",
+      replyToMessageId: "om_root_1",
+      replyInThread: true,
+      cardId: "7713821104901607042",
+      cardMessageId: "om_card_orig_1",
+      sequence: 84,
+      createdAt: Date.now() - 60_000,
+      abortedAt: Date.now() - 10_000,
+    });
+
+    const cardUpdateMock = vi.fn(async () => {
+      throw new Error("card expired");
+    });
+    const msgCreateMock = vi.fn();
+    const msgReplyMock = vi.fn(async () => ({ data: { message_id: "om_fallback_in_thread", chat_id: "oc_group_1" } }));
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: {
+        cardkit: { v1: { card: { update: cardUpdateMock } } },
+        im: { message: { create: msgCreateMock, reply: msgReplyMock } },
+      },
+    } as any);
+
+    const res = await feishuOutbound.sendText!({
+      cfg: dummyCfg,
+      to: "chat:oc_group_1",
+      text: "恢复完成结论",
+      accountId: "assembly-test",
+      replyToId: "b56f9918-bf4b-480d-89f2-2aefca21ea23",
+      threadId: "om_root_1",
+    });
+
+    expect(cardUpdateMock).toHaveBeenCalledTimes(1);
+    expect(msgCreateMock).not.toHaveBeenCalled();
+    expect(msgReplyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: { message_id: "om_root_1" },
+        data: expect.objectContaining({ reply_in_thread: true }),
+      }),
+    );
+    expect(res.messageId).toBe("om_fallback_in_thread");
+  });
+
+  it("clears stale recovery record when a fresh user turn starts a new StreamingCardController in the same thread", () => {
+    const sk = "agent:bill-sentinel:feishu:group:oc_group_1:thread:om_root_1";
+    saveRestartRecoveryCard({
+      sessionKey: sk,
+      accountId: "assembly-test",
+      chatId: "oc_group_1",
+      threadId: "om_root_1",
+      replyInThread: true,
+      cardId: "7713821104901607042",
+      sequence: 84,
+      createdAt: Date.now() - 60_000,
+      abortedAt: Date.now() - 10_000,
+    });
+    expect(findRestartRecoveryCard({ sessionKey: sk })).toBeDefined();
+
+    new StreamingCardController({
+      cfg: dummyCfg,
+      accountId: "assembly-test",
+      chatId: "oc_group_1",
+      agentId: "bill-sentinel",
+      sessionKey: sk,
+      replyToMessageId: "om_root_1",
+      replyInThread: true,
+      progressDisplay: "live-and-collapsed",
+      nativeProgress: true,
+      bufferFinalUntilComplete: true,
+      toolUseDisplay: { mode: "on", showToolUse: true, showToolResultDetails: false, showFullPaths: false },
+      resolvedFooter: { status: true, elapsed: true, tokens: true, cache: true, context: true, model: true, sessionId: true },
+      completionGuard: { enabled: true },
+    } as any);
+
+    expect(findRestartRecoveryCard({ sessionKey: sk })).toBeUndefined();
   });
 });

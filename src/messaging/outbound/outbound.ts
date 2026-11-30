@@ -16,8 +16,24 @@ import type { ChannelOutboundAdapter } from 'openclaw/plugin-sdk/channel-send-re
 import { LarkClient } from '../../core/lark-client';
 import { larkLogger } from '../../core/lark-logger';
 import { parseFeishuRouteTarget } from '../../core/targets';
-import { isValidFeishuMessageId, normalizeFeishuMessageId as normalizeMessageId } from '../../core/feishu-message-id';
+import {
+  isValidFeishuMessageId,
+  normalizeFeishuMessageId as normalizeMessageId,
+  parseFeishuSessionScope,
+  stripFeishuTargetPrefix,
+} from '../../core/feishu-message-id';
 import { resolveActiveController } from '../../card/streaming-card-controller';
+import { buildCardContent, toCardKit2 } from '../../card/builder';
+import { updateCardKitCard } from '../../card/cardkit';
+import { sanitizeTextSegmentsForCard } from '../../card/card-error';
+import { optimizeMarkdownStyle } from '../../card/markdown-style';
+import { updateCardFeishu } from './send';
+import {
+  consumeRestartRecoveryCard,
+  findRestartRecoveryCard,
+  peekOutboundSessionRouteHint,
+  recordOutboundSessionRouteHint,
+} from '../../card/restart-card-recovery';
 import { isCommentTarget } from '../../core/comment-target';
 import { isSyntheticTarget } from '../../core/synthetic-target';
 import type { FeishuSendResult } from '../types';
@@ -258,6 +274,152 @@ export function shouldSuppressFeishuOutboundToolPayload(
   return !activeController;
 }
 
+export interface ReplyPayloadSendingDecision {
+  cancel: boolean;
+  reason?: string;
+}
+
+/**
+ * Unified `reply_payload_sending` policy gate for Feishu:
+ * 1. Block cross-scope diffusion (e.g., a group or thread session trying to
+ *    route a reply to a DM `ou_*` or a different `oc_*` chat).
+ * 2. Suppress raw non-card `tool` summary bubbles (`Exec`, `Read: /opt/tiger/...`).
+ * 3. Record short-TTL route hints (sessionKey + threadId) so downstream
+ *    `feishuOutbound` preserves strict thread isolation and can update an
+ *    interrupted restart card in place.
+ */
+export function evaluateFeishuReplyPayloadSending(
+  event: {
+    kind?: string;
+    channel?: string;
+    sessionKey?: string;
+    runId?: string;
+    payload?: {
+      interactive?: unknown;
+      btw?: unknown;
+      audioAsVoice?: unknown;
+      mediaUrl?: string;
+      mediaUrls?: string[];
+      channelData?: Record<string, unknown>;
+    };
+  },
+  ctx?: { channelId?: string; accountId?: string; conversationId?: string; sessionKey?: string; runId?: string },
+): ReplyPayloadSendingDecision | undefined {
+  const channel = (event?.channel ?? ctx?.channelId ?? '').trim().toLowerCase();
+  if (channel !== 'feishu') return undefined;
+
+  const sessionKey = event?.sessionKey ?? ctx?.sessionKey;
+  const sessionScope = parseFeishuSessionScope(sessionKey);
+  const rawConv = ctx?.conversationId?.trim();
+  const normalizedTarget = rawConv ? stripFeishuTargetPrefix(rawConv) : null;
+
+  // 1. Cross-scope / Group->DM diffusion guard
+  if (sessionScope && normalizedTarget) {
+    if (sessionScope.kind === 'group') {
+      if (normalizedTarget.startsWith('ou_') || normalizedTarget !== sessionScope.targetId) {
+        log.warn(
+          `reply_payload_sending: blocked cross-scope diffusion from group session ${sessionScope.targetId} (thread=${sessionScope.threadId ?? '-'}) to target ${normalizedTarget}`,
+        );
+        return { cancel: true, reason: 'feishu_cross_scope_diffusion_blocked' };
+      }
+    } else if (sessionScope.kind === 'direct') {
+      if (normalizedTarget.startsWith('oc_')) {
+        log.warn(
+          `reply_payload_sending: blocked cross-scope diffusion from direct session ${sessionScope.targetId} to group ${normalizedTarget}`,
+        );
+        return { cancel: true, reason: 'feishu_cross_scope_diffusion_blocked' };
+      }
+    }
+  }
+
+  // 2. Non-card tool summary suppression
+  if (shouldSuppressFeishuOutboundToolPayload(event, ctx)) {
+    log.debug(
+      `reply_payload_sending: suppressed non-card Feishu tool payload (session=${sessionKey ?? '-'})`,
+    );
+    return { cancel: true, reason: 'feishu_non_card_tool_payload_suppressed' };
+  }
+
+  // 3. Record route hint for downstream outbound sendText/sendPayload
+  if (sessionScope && (normalizedTarget || sessionScope.targetId)) {
+    recordOutboundSessionRouteHint({
+      accountId: ctx?.accountId,
+      targetId: normalizedTarget ?? sessionScope.targetId,
+      sessionKey,
+      threadId: sessionScope.threadId,
+    });
+  }
+
+  return undefined;
+}
+
+async function tryDeliverToRestartRecoveryCard(params: {
+  cfg: ClawdbotConfig;
+  to: string;
+  text: string;
+  accountId?: string;
+  threadId?: string;
+  sessionKey?: string;
+}): Promise<FeishuSendResult | undefined> {
+  const bareChatId = stripFeishuTargetPrefix(params.to);
+  if (!bareChatId || !params.text.trim()) return undefined;
+  const rec = findRestartRecoveryCard({
+    sessionKey: params.sessionKey,
+    accountId: params.accountId,
+    chatId: bareChatId,
+    threadId: params.threadId,
+  });
+  if (!rec) return undefined;
+
+  const styledText = optimizeMarkdownStyle(params.text, 1);
+  const [safeText] = sanitizeTextSegmentsForCard([styledText]);
+  const card = buildCardContent('complete', {
+    text: safeText || styledText,
+    elapsedMs: Math.max(0, Date.now() - rec.createdAt),
+    showToolUse: false,
+    isAborted: false,
+    footer: rec.resolvedFooter as any,
+    footerMetrics: rec.sessionId ? { sessionId: rec.sessionId } : undefined,
+  });
+
+  try {
+    if (rec.cardId) {
+      const nextSeq = (Number.isSafeInteger(rec.sequence) ? rec.sequence : 1) + 1;
+      await updateCardKitCard({
+        cfg: params.cfg,
+        cardId: rec.cardId,
+        card: toCardKit2(card),
+        sequence: nextSeq,
+        accountId: params.accountId ?? rec.accountId,
+      });
+      consumeRestartRecoveryCard(rec);
+      log.info(
+        `updated restart-interrupted CardKit card in place (cardId=${rec.cardId}, seq=${nextSeq}, chat=${rec.chatId}, thread=${rec.threadId ?? '-'})`,
+      );
+      return { messageId: rec.cardMessageId ?? rec.cardId, chatId: rec.chatId };
+    }
+    if (rec.cardMessageId) {
+      await updateCardFeishu({
+        cfg: params.cfg,
+        messageId: rec.cardMessageId,
+        card,
+        accountId: params.accountId ?? rec.accountId,
+      });
+      consumeRestartRecoveryCard(rec);
+      log.info(
+        `updated restart-interrupted IM card in place (messageId=${rec.cardMessageId}, chat=${rec.chatId}, thread=${rec.threadId ?? '-'})`,
+      );
+      return { messageId: rec.cardMessageId, chatId: rec.chatId };
+    }
+  } catch (err) {
+    consumeRestartRecoveryCard(rec);
+    log.warn(
+      `failed to update restart-interrupted card in place (cardId=${rec.cardId ?? '-'}, messageId=${rec.cardMessageId ?? '-'}); falling back to in-thread reply: ${String(err)}`,
+    );
+  }
+  return undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Adapter
 // ---------------------------------------------------------------------------
@@ -289,8 +451,27 @@ export const feishuOutbound: ChannelOutboundAdapter = {
       return { channel: 'feishu', ...result };
     }
 
-    const ctx = resolveFeishuSendContext({ cfg, to, accountId, replyToId, threadId });
+    const rawRouteHint = peekOutboundSessionRouteHint({ accountId, targetId: to });
+    const explicitThreadStr =
+      threadId != null && String(threadId).trim() !== '' ? String(threadId).trim() : undefined;
+    const routeHint =
+      rawRouteHint && (!explicitThreadStr || !rawRouteHint.threadId || rawRouteHint.threadId === explicitThreadStr)
+        ? rawRouteHint
+        : undefined;
+    const effectiveThreadInput = explicitThreadStr ?? routeHint?.threadId;
+    const ctx = resolveFeishuSendContext({ cfg, to, accountId, replyToId, threadId: effectiveThreadInput });
     const finalText = applyOutboundMentions(text, ctx.to);
+    const recovered = await tryDeliverToRestartRecoveryCard({
+      cfg: ctx.cfg,
+      to: ctx.to,
+      text: finalText,
+      accountId: ctx.accountId,
+      threadId: ctx.threadId,
+      sessionKey: routeHint?.sessionKey,
+    });
+    if (recovered) {
+      return { channel: 'feishu', ...recovered };
+    }
     const result = await sendTextLark({ ...ctx, to: ctx.to, text: finalText });
     return { channel: 'feishu', ...result };
   },
@@ -315,7 +496,15 @@ export const feishuOutbound: ChannelOutboundAdapter = {
       return { channel: 'feishu', ...result };
     }
 
-    const ctx = resolveFeishuSendContext({ cfg, to, accountId, replyToId, threadId });
+    const rawRouteHint = peekOutboundSessionRouteHint({ accountId, targetId: to });
+    const explicitThreadStr =
+      threadId != null && String(threadId).trim() !== '' ? String(threadId).trim() : undefined;
+    const routeHint =
+      rawRouteHint && (!explicitThreadStr || !rawRouteHint.threadId || rawRouteHint.threadId === explicitThreadStr)
+        ? rawRouteHint
+        : undefined;
+    const effectiveThreadInput = explicitThreadStr ?? routeHint?.threadId;
+    const ctx = resolveFeishuSendContext({ cfg, to, accountId, replyToId, threadId: effectiveThreadInput });
     const normalizedCaption = text ? applyOutboundMentions(text, ctx.to) : text;
 
     // Feishu media messages do not support inline captions — send text first.
@@ -398,6 +587,17 @@ export const feishuOutbound: ChannelOutboundAdapter = {
 
     // No media: text-only
     if (mediaUrls.length === 0) {
+      const recovered = await tryDeliverToRestartRecoveryCard({
+        cfg: ctx.cfg,
+        to: ctx.to,
+        text,
+        accountId: ctx.accountId,
+        threadId: ctx.threadId,
+        sessionKey: routeHint?.sessionKey,
+      });
+      if (recovered) {
+        return { channel: 'feishu', ...recovered };
+      }
       const result = await sendTextLark({ ...ctx, to: ctx.to, text });
       return { channel: 'feishu', ...result };
     }

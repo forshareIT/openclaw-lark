@@ -11,7 +11,8 @@
 import type { OpenClawPluginApi } from './src/core/sdk-compat';
 import { emptyPluginConfigSchema } from './src/core/sdk-compat';
 import { feishuPlugin } from './src/channel/plugin';
-import { shouldSuppressFeishuOutboundToolPayload } from './src/messaging/outbound/outbound';
+import { evaluateFeishuReplyPayloadSending } from './src/messaging/outbound/outbound';
+import { markGatewayStopping } from './src/card/restart-card-recovery';
 import { LarkClient } from './src/core/lark-client';
 import { registerOapiTools } from './src/tools/oapi/index';
 import { registerFeishuMcpDocTools } from './src/tools/mcp/doc/index';
@@ -189,6 +190,7 @@ const plugin = {
       }
     };
     api.on('gateway_stop', () => {
+      markGatewayStopping();
       for (const timer of feedbackRetryTimers) clearTimeout(timer);
       feedbackRetryTimers.clear();
       closeFeedbackStores();
@@ -247,13 +249,7 @@ const plugin = {
       return controller.beforeFinalize(event, ctx);
     });
     (api as any).on('reply_payload_sending', (event: any, ctx: any) => {
-      if (shouldSuppressFeishuOutboundToolPayload(event, ctx)) {
-        log.debug(
-          `reply_payload_sending: suppressed non-card Feishu tool payload (session=${event?.sessionKey ?? ctx?.sessionKey ?? '-'})`,
-        );
-        return { cancel: true, reason: 'feishu_non_card_tool_payload_suppressed' };
-      }
-      return undefined;
+      return evaluateFeishuReplyPayloadSending(event, ctx);
     });
     (api as any).on('agent_end', async (event: any, ctx: any) => {
       if (event.success) return;
