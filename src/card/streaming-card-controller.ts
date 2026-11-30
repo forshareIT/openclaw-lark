@@ -896,8 +896,17 @@ class StreamingCardController {
                 const stored = await this.loadFooterSessionMetrics();
                 const sameModel = stored?.model && observed.model &&
                     (observed.model === stored.model || observed.model.endsWith(`/${stored.model}`));
-                const sameUsage = ['inputTokens', 'outputTokens', 'cacheRead'].every((key) =>
-                    observed[key] === undefined || stored?.[key] === observed[key]);
+                // Pi multi-call turns accumulate input/output/cacheRead in llm_output
+                // hooks, while OpenClaw's session store persists turn-summed input/output
+                // alongside last-call cacheRead and fresh last-call totalTokens.
+                const sameUsage =
+                    (observed.inputTokens === undefined || stored?.inputTokens === observed.inputTokens) &&
+                    (observed.outputTokens === undefined || stored?.outputTokens === observed.outputTokens) &&
+                    (observed.cacheRead === undefined ||
+                        stored?.cacheRead === observed.cacheRead ||
+                        (Number.isSafeInteger(stored?.cacheRead) &&
+                            stored.cacheRead >= 0 &&
+                            stored.cacheRead <= observed.cacheRead));
                 if (stored?.sessionId === observed.sessionId && sameModel && sameUsage &&
                     stored.totalTokensFresh === true && Number.isSafeInteger(stored.totalTokens) &&
                     stored.totalTokens >= 0 && Number.isSafeInteger(stored.contextTokens) && stored.contextTokens > 0) {
