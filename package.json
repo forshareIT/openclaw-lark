@@ -1,6 +1,6 @@
 {
   "name": "@bytedance-dev/custom-openclaw-lark",
-  "version": "2026.7.16-custom.14",
+  "version": "2026.7.16-custom.15",
   "description": "Custom OpenClaw Lark/Feishu channel plugin (OpenClaw >=2026.11 + Bill Sentinel feedback-v1)",
   "type": "module",
   "exports": {

@@ -171,6 +171,19 @@ export function buildInboundPayload(
     extraFields?: Record<string, unknown>;
   },
 ): ReturnType<typeof LarkClient.runtime.channel.reply.finalizeInboundContext> {
+  // OpenClaw >=2026.11 classifies inbound commands in `finalizeInboundContext`
+  // via `CommandSource` (`'text'` -> `CommandTurn.kind = 'text-slash'`).
+  // Without `CommandSource: 'text'`, `resolveCommandTurnContext` falls back to
+  // `{ kind: 'normal', source: 'message', authorized: false }`, which disables
+  // `isActiveRunSafeCommandTurn` (`/btw`, `/status`, `/help`, `/stop`) and
+  // `isExplicitSteerCommandTurn` (`/steer`, `/tell`), forcing them to wait
+  // behind the active run's `successor-barrier` even after bypassing the
+  // Feishu per-chat queue. Only mark recognized slash control commands so
+  // ordinary messages starting with `/` (e.g. file paths) stay normal turns.
+  const isTextSlashControlCommand =
+    opts.commandBody.trim().startsWith('/') &&
+    Boolean(dc.core.channel.commands?.isControlCommandMessage?.(opts.commandBody, dc.accountScopedCfg));
+
   return dc.core.channel.reply.finalizeInboundContext({
     // extraFields first — fixed fields below always take precedence
     ...opts.extraFields,
@@ -178,6 +191,7 @@ export function buildInboundPayload(
     BodyForAgent: opts.bodyForAgent,
     RawBody: opts.rawBody,
     CommandBody: opts.commandBody,
+    ...(isTextSlashControlCommand ? { CommandSource: 'text' as const } : {}),
     From: dc.feishuFrom,
     To: dc.feishuTo,
     SessionKey: dc.threadSessionKey ?? dc.route.sessionKey,
