@@ -33,6 +33,9 @@ function _optimizeMarkdownStyle(text: string, cardVersion = 2): string {
     return `${prefix}${MARK}${codeBlocks.push(block) - 1}___`;
   });
 
+  // ── 1b. 修复 CommonMark 中文标点邻接加粗（避免飞书卡片裸露 **）──
+  r = normalizeCommonMarkBoldFlanking(r);
+
   // ── 2. 标题降级 ────────────────────────────────────────────────────
   // 只有当原文档包含 h1~h3 标题时才执行降级
   // 先处理 H2~H6 → H5，再处理 H1 → H4
@@ -81,6 +84,65 @@ function _optimizeMarkdownStyle(text: string, cardVersion = 2): string {
 
   // ── 6. 压缩多余空行（3 个以上连续换行 → 2 个）────────────────────
   r = r.replace(/\n{3,}/g, '\n\n');
+
+  return r;
+}
+
+
+// CommonMark 0.31.2 punctuation class: Unicode general category P plus ASCII symbols $ + < = > ^ ` | ~.
+const COMMONMARK_PUNCT_RE = /[\p{P}$+<=>^`|~]/u;
+const COMMONMARK_SPACE_RE = /[\s\u00A0\u2000-\u200A\u3000]/;
+
+function isCommonMarkSpaceOrEmpty(ch: string | undefined): boolean {
+  return !ch || COMMONMARK_SPACE_RE.test(ch);
+}
+
+function isCommonMarkPunct(ch: string | undefined): boolean {
+  return Boolean(ch && COMMONMARK_PUNCT_RE.test(ch));
+}
+
+/**
+ * Fix `**...**` strong emphasis spans that violate CommonMark left/right-flanking
+ * rules when adjacent to CJK or ASCII punctuation (e.g. `**范围：**CN`,
+ * `**置信度：**高`, `**（已达 152 天）**导致`, `再叠加**（原因）**`).
+ *
+ * Caller should already have replaced fenced code blocks. Inline code spans are
+ * protected internally so backtick content is never altered.
+ */
+export function normalizeCommonMarkBoldFlanking(text: string): string {
+  if (!text.includes('**')) return text;
+
+  // Protect inline code spans (`...`, ``...``). Using `_` on both placeholder
+  // boundaries preserves CommonMark punctuation semantics (backtick is ASCII punct).
+  const inlineCodes: string[] = [];
+  let r = text.replace(/(`+)(?!`)([^\n]*?)(?<!`)\1(?!`)/g, (m) => {
+    return `_\uE000IC_${inlineCodes.push(m) - 1}\uE000_`;
+  });
+
+  // Match single-line `**...**` strong spans (excluding `***` and whitespace-padded delimiters).
+  const BOLD_RE = /(?<!\*)\*\*(?!\*|\s)((?:[^*\n]|(?<!\*)\*(?!\*))+?)(?<!\s|\*)\*\*(?!\*)/g;
+
+  r = r.replace(BOLD_RE, (match, inner: string, offset: number, source: string) => {
+    const chars = Array.from(inner);
+    const firstInner = chars[0];
+    const lastInner = chars[chars.length - 1];
+
+    const prev = offset > 0 ? Array.from(source.slice(Math.max(0, offset - 2), offset)).pop() : undefined;
+    const afterOffset = offset + match.length;
+    const next = afterOffset < source.length ? Array.from(source.slice(afterOffset, afterOffset + 2))[0] : undefined;
+
+    const needLeadingSpace =
+      isCommonMarkPunct(firstInner) && !isCommonMarkSpaceOrEmpty(prev) && !isCommonMarkPunct(prev);
+    const needTrailingSpace =
+      isCommonMarkPunct(lastInner) && !isCommonMarkSpaceOrEmpty(next) && !isCommonMarkPunct(next);
+
+    if (!needLeadingSpace && !needTrailingSpace) return match;
+    return `${needLeadingSpace ? ' ' : ''}${match}${needTrailingSpace ? ' ' : ''}`;
+  });
+
+  if (inlineCodes.length > 0) {
+    r = r.replace(/_\uE000IC_(\d+)\uE000_/g, (_m, idx) => inlineCodes[Number(idx)] ?? _m);
+  }
 
   return r;
 }
