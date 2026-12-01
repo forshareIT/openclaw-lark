@@ -40,6 +40,8 @@ import * as auth_challenge_delivery_1 from './auth-challenge-delivery.js';
 const log = (0, lark_logger_1.larkLogger)('card/streaming');
 const INCOMPLETE_REPLY_TEXT = '本次调查尚未完成，未取得可交付的结论。已停止本轮处理，请稍后重试。';
 const NATIVE_HEARTBEAT_MS = 15_000;
+const DEFAULT_TRANSPORT_RETRY_DELAYS_MS = [400, 1200];
+const MAX_CONSECUTIVE_STREAM_TRANSPORT_FAILURES = 5;
 // Local arrival times survive sanitizing/buffering; never trust a payload timestamp.
 const nativeEventReceivedAt = new WeakMap();
 function captureNativeEventArrival(event) {
@@ -599,6 +601,7 @@ class StreamingCardController {
         cardKitSequence: 0,
         cardMessageId: null,
     };
+    consecutiveStreamTransportFailures = 0;
     text = {
         accumulatedText: '',
         completedText: '',
@@ -2369,10 +2372,22 @@ class StreamingCardController {
             await this.flush.waitForFlush();
         }
         const idleEffectiveCardId = this.cardKit.cardKitCardId ?? this.cardKit.originalCardKitCardId;
+        let terminalFallbackCardData = null;
         try {
             if (this.cardKit.cardMessageId) {
                 if (idleEffectiveCardId) {
-                    await this.closeStreamingMode(idleEffectiveCardId, 'onIdle');
+                    try {
+                        await this.closeStreamingMode(idleEffectiveCardId, 'onIdle');
+                    }
+                    catch (closeErr) {
+                        if (this.guard.terminate('onIdle.closeStreamingMode', closeErr)) {
+                            return;
+                        }
+                        log.warn('onIdle: closeStreamingMode failed, continuing to final card update', {
+                            cardId: idleEffectiveCardId,
+                            error: extractApiDetail(closeErr),
+                        });
+                    }
                 }
                 const isNoReplyLeak = !this.text.completedText && reply_runtime_1.SILENT_REPLY_TOKEN.startsWith(this.text.accumulatedText.trim());
                 const incomplete = this.completionGuardStatus === 'incomplete';
@@ -2416,29 +2431,37 @@ class StreamingCardController {
                         : undefined,
                     disableCharts: !idleEffectiveCardId,
                 };
+                terminalFallbackCardData = {
+                    ...completeCardData,
+                    feedback: undefined,
+                    disableCharts: true,
+                };
                 const updateFinalCard = async (card, source) => {
-                    if (idleEffectiveCardId) {
-                        const seqBeforeUpdate = this.cardKit.cardKitSequence;
-                        this.cardKit.cardKitSequence += 1;
-                        log.info('onIdle: updating final card', {
-                            source,
-                            seqBefore: seqBeforeUpdate,
-                            seqAfter: this.cardKit.cardKitSequence,
-                        });
-                        await (0, cardkit_1.updateCardKitCard)({
+                    await this.runWithTransientTransportRetry(`onIdle.updateFinalCard.${source}`, async (attempt) => {
+                        if (idleEffectiveCardId) {
+                            const seqBeforeUpdate = this.cardKit.cardKitSequence;
+                            this.cardKit.cardKitSequence += 1;
+                            log.info('onIdle: updating final card', {
+                                source,
+                                seqBefore: seqBeforeUpdate,
+                                seqAfter: this.cardKit.cardKitSequence,
+                                ...(attempt > 0 ? { retryAttempt: attempt } : {}),
+                            });
+                            await (0, cardkit_1.updateCardKitCard)({
+                                cfg: this.deps.cfg,
+                                cardId: idleEffectiveCardId,
+                                card: (0, builder_1.toCardKit2)(card),
+                                sequence: this.cardKit.cardKitSequence,
+                                accountId: this.deps.accountId,
+                            });
+                            return;
+                        }
+                        await (0, send_1.updateCardFeishu)({
                             cfg: this.deps.cfg,
-                            cardId: idleEffectiveCardId,
-                            card: (0, builder_1.toCardKit2)(card),
-                            sequence: this.cardKit.cardKitSequence,
+                            messageId: this.cardKit.cardMessageId,
+                            card,
                             accountId: this.deps.accountId,
                         });
-                        return;
-                    }
-                    await (0, send_1.updateCardFeishu)({
-                        cfg: this.deps.cfg,
-                        messageId: this.cardKit.cardMessageId,
-                        card,
-                        accountId: this.deps.accountId,
                     });
                 };
                 let completeCard = (0, builder_1.buildCardContent)('complete', completeCardData);
@@ -2446,6 +2469,9 @@ class StreamingCardController {
                     await updateFinalCard(completeCard, 'complete');
                 }
                 catch (initialError) {
+                    if (this.guard.terminate('onIdle.updateFinalCard', initialError)) {
+                        return;
+                    }
                     const hadCharts = (0, chart_elements_1.cardHasChartElements)(completeCard);
                     if (hadCharts) {
                         log.warn('final card update with chart elements failed; retrying without charts', {
@@ -2457,6 +2483,9 @@ class StreamingCardController {
                             await updateFinalCard(noChartCard, 'chart_fallback');
                         }
                         catch (noChartError) {
+                            if (this.guard.terminate('onIdle.chartFallback', noChartError)) {
+                                return;
+                            }
                             if (!noChartData.feedback)
                                 throw noChartError;
                             log.warn('final card update with feedback failed after chart fallback; retrying without feedback', {
@@ -2494,7 +2523,40 @@ class StreamingCardController {
             }
         }
         catch (err) {
-            log.warn('final card update failed', { error: String(err) });
+            if (this.guard.terminate('onIdle', err) || this.deliverySuppressed) {
+                log.warn('final card update stopped due to unavailable message or suppressed delivery', {
+                    error: String(err),
+                });
+            }
+            else if (terminalFallbackCardData) {
+                log.warn('final card update failed; attempting new reply card fallback', {
+                    error: extractApiDetail(err),
+                });
+                try {
+                    const fallbackCard = (0, builder_1.toCardKit2)((0, builder_1.buildCardContent)('complete', terminalFallbackCardData));
+                    const sent = await this.runWithTransientTransportRetry('onIdle.sendFallbackCard', () => (0, send_1.sendCardFeishu)({
+                        cfg: this.deps.cfg,
+                        to: this.deps.chatId,
+                        card: fallbackCard,
+                        replyToMessageId: this.deps.replyToMessageId,
+                        replyInThread: this.deps.replyInThread,
+                        accountId: this.deps.accountId,
+                    }));
+                    log.info('reply completed via new reply card fallback', {
+                        elapsedMs: this.elapsed(),
+                        fallbackMessageId: sent?.messageId,
+                    });
+                }
+                catch (fallbackErr) {
+                    log.error('final card update and fallback reply card both failed', {
+                        error: extractApiDetail(fallbackErr),
+                        originalError: extractApiDetail(err),
+                    });
+                }
+            }
+            else {
+                log.warn('final card update failed', { error: String(err) });
+            }
         }
         finally {
             (0, tool_use_trace_store_1.clearToolUseTraceRun)(this.toolTraceKey);
@@ -2842,6 +2904,7 @@ class StreamingCardController {
                     });
                     this.text.lastFlushedText = resolvedText;
                 }
+                this.consecutiveStreamTransportFailures = 0;
             }
             else {
                 log.debug('flushCardUpdate: IM patch fallback');
@@ -2895,6 +2958,30 @@ class StreamingCardController {
                 });
                 this.cardKit.cardKitCardId = null;
                 this.stopNativeHeartbeat();
+                return;
+            }
+            // 底层传输/TLS 瞬态错误（如 proxy EPROTO、连接重置、502/503/504）—
+            // 跳过此帧，避免单次网络抖动永久关闭流式更新；仅连续失败达阈值后才暂停中间态更新。
+            if ((0, card_error_1.isTransientTransportError)(err) && this.cardKit.cardKitCardId) {
+                this.consecutiveStreamTransportFailures += 1;
+                const apiDetail = extractApiDetail(err);
+                log.warn('flushCardUpdate: transient transport error, skipping frame', {
+                    seq: this.cardKit.cardKitSequence,
+                    consecutiveFailures: this.consecutiveStreamTransportFailures,
+                    apiDetail,
+                });
+                if (this.consecutiveStreamTransportFailures >= MAX_CONSECUTIVE_STREAM_TRANSPORT_FAILURES) {
+                    log.warn('flushCardUpdate: consecutive transient transport failures reached threshold, suspending CardKit streaming until terminal update', {
+                        seq: this.cardKit.cardKitSequence,
+                        consecutiveFailures: this.consecutiveStreamTransportFailures,
+                    });
+                    this.cardKit.cardKitCardId = null;
+                    this.stopNativeHeartbeat();
+                    return;
+                }
+                if (this.toolUsePanelRevision > this.lastFlushedToolUsePanelRevision) {
+                    this.schedulePendingToolUseStatusUpdate(reply_dispatcher_types_1.THROTTLE_CONSTANTS.REASONING_STATUS_MS);
+                }
                 return;
             }
             const apiDetail = extractApiDetail(err);
@@ -2965,49 +3052,99 @@ class StreamingCardController {
     finalizeCard(source, reason) {
         this.transition('completed', source, reason);
     }
+    get transportRetryDelaysMs() {
+        return Array.isArray(this.deps.transportRetryDelaysMs)
+            ? this.deps.transportRetryDelaysMs
+            : DEFAULT_TRANSPORT_RETRY_DELAYS_MS;
+    }
+    async runWithTransientTransportRetry(label, fn) {
+        const delays = this.transportRetryDelaysMs;
+        let attempt = 0;
+        while (true) {
+            try {
+                return await fn(attempt);
+            }
+            catch (err) {
+                if (this.guard.terminate(label, err)) {
+                    throw err;
+                }
+                if (!(0, card_error_1.isTransientTransportError)(err) || attempt >= delays.length) {
+                    throw err;
+                }
+                const delayMs = Math.max(0, Number(delays[attempt]) || 0);
+                attempt += 1;
+                log.warn(`${label}: transient transport error, retrying`, {
+                    attempt,
+                    maxRetries: delays.length,
+                    delayMs,
+                    error: extractApiDetail(err),
+                });
+                if (delayMs > 0) {
+                    await new Promise((resolve) => setTimeout(resolve, delayMs));
+                }
+            }
+        }
+    }
     async closeStreamingMode(cardId, label) {
-        const seqBeforeClose = this.cardKit.cardKitSequence;
-        this.cardKit.cardKitSequence += 1;
-        log.info(`${label}: closing streaming mode`, {
-            seqBefore: seqBeforeClose,
-            seqAfter: this.cardKit.cardKitSequence,
+        await this.runWithTransientTransportRetry(`${label}.closeStreamingMode`, async (attempt) => {
+            const seqBeforeClose = this.cardKit.cardKitSequence;
+            this.cardKit.cardKitSequence += 1;
+            log.info(`${label}: closing streaming mode`, {
+                seqBefore: seqBeforeClose,
+                seqAfter: this.cardKit.cardKitSequence,
+                ...(attempt > 0 ? { retryAttempt: attempt } : {}),
+            });
+            try {
+                await (0, cardkit_1.setCardStreamingMode)({
+                    cfg: this.deps.cfg,
+                    cardId,
+                    streamingMode: false,
+                    sequence: this.cardKit.cardKitSequence,
+                    accountId: this.deps.accountId,
+                });
+            }
+            catch (err) {
+                const apiCode = (0, api_error_1.extractLarkApiCode)(err);
+                if (apiCode !== 300309)
+                    throw err;
+                log.info(`${label}: streaming mode was already closed by Feishu`, {
+                    apiCode,
+                    sequence: this.cardKit.cardKitSequence,
+                });
+            }
         });
-        try {
-            await (0, cardkit_1.setCardStreamingMode)({
-                cfg: this.deps.cfg,
-                cardId,
-                streamingMode: false,
-                sequence: this.cardKit.cardKitSequence,
-                accountId: this.deps.accountId,
-            });
-        }
-        catch (err) {
-            const apiCode = (0, api_error_1.extractLarkApiCode)(err);
-            if (apiCode !== 300309)
-                throw err;
-            log.info(`${label}: streaming mode was already closed by Feishu`, {
-                apiCode,
-                sequence: this.cardKit.cardKitSequence,
-            });
-        }
     }
     /**
      * Close streaming mode then update card content (shared by onError and abortCard).
      */
     async closeStreamingAndUpdate(cardId, card, label) {
-        await this.closeStreamingMode(cardId, label);
-        const seqBeforeUpdate = this.cardKit.cardKitSequence;
-        this.cardKit.cardKitSequence += 1;
-        log.info(`${label}: updating card`, {
-            seqBefore: seqBeforeUpdate,
-            seqAfter: this.cardKit.cardKitSequence,
-        });
-        await (0, cardkit_1.updateCardKitCard)({
-            cfg: this.deps.cfg,
-            cardId,
-            card: (0, builder_1.toCardKit2)(card),
-            sequence: this.cardKit.cardKitSequence,
-            accountId: this.deps.accountId,
+        try {
+            await this.closeStreamingMode(cardId, label);
+        }
+        catch (closeErr) {
+            if (this.guard.terminate(`${label}.closeStreamingMode`, closeErr)) {
+                return;
+            }
+            log.warn(`${label}: closeStreamingMode failed, continuing to card update`, {
+                cardId,
+                error: extractApiDetail(closeErr),
+            });
+        }
+        await this.runWithTransientTransportRetry(`${label}.updateCard`, async (attempt) => {
+            const seqBeforeUpdate = this.cardKit.cardKitSequence;
+            this.cardKit.cardKitSequence += 1;
+            log.info(`${label}: updating card`, {
+                seqBefore: seqBeforeUpdate,
+                seqAfter: this.cardKit.cardKitSequence,
+                ...(attempt > 0 ? { retryAttempt: attempt } : {}),
+            });
+            await (0, cardkit_1.updateCardKitCard)({
+                cfg: this.deps.cfg,
+                cardId,
+                card: (0, builder_1.toCardKit2)(card),
+                sequence: this.cardKit.cardKitSequence,
+                accountId: this.deps.accountId,
+            });
         });
     }
 }

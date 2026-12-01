@@ -140,6 +140,61 @@ export function isCardRateLimitError(err: unknown): boolean {
   return parsed.code === CARD_ERROR.RATE_LIMITED;
 }
 
+const TRANSIENT_TRANSPORT_CODES = new Set([
+  'EPROTO',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'ECONNABORTED',
+  'ERR_SSL_WRONG_VERSION_NUMBER',
+  'ERR_TLS_HANDSHAKE_TIMEOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+const TRANSIENT_TRANSPORT_MESSAGE_RE =
+  /\b(EPROTO|ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|ECONNABORTED|socket hang up|wrong version number|TLS|handshake|network error|timeout of \d+ms exceeded)\b/i;
+
+/**
+ * 判断错误是否为可重试的底层传输/TLS/网关瞬态故障（如 proxy EPROTO、连接重置、502/503/504）。
+ *
+ * 若包含非零飞书业务 API code（如 230099/300309/230011），则不属于传输瞬态错误。
+ */
+export function isTransientTransportError(err: unknown): boolean {
+  const apiCode = extractLarkApiCode(err);
+  if (apiCode !== undefined && apiCode !== 0) return false;
+  if (!err) return false;
+  if (typeof err === 'object') {
+    const e = err as {
+      code?: unknown;
+      errno?: unknown;
+      message?: unknown;
+      cause?: { code?: unknown; errno?: unknown; message?: unknown };
+      response?: { status?: unknown };
+    };
+    for (const candidate of [e.code, e.errno, e.cause?.code, e.cause?.errno]) {
+      if (typeof candidate === 'string' && TRANSIENT_TRANSPORT_CODES.has(candidate)) {
+        return true;
+      }
+    }
+    const status = e.response?.status;
+    if (typeof status === 'number' && (status === 429 || (status >= 500 && status <= 504))) {
+      return true;
+    }
+    for (const msg of [e.message, e.cause?.message]) {
+      if (typeof msg === 'string' && TRANSIENT_TRANSPORT_MESSAGE_RE.test(msg)) {
+        return true;
+      }
+    }
+  }
+  return TRANSIENT_TRANSPORT_MESSAGE_RE.test(String(err));
+}
+
 // ---------------------------------------------------------------------------
 // Text sanitization
 // ---------------------------------------------------------------------------
