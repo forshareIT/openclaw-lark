@@ -13,6 +13,14 @@ import { emptyPluginConfigSchema } from './src/core/sdk-compat';
 import { feishuPlugin } from './src/channel/plugin';
 import { evaluateFeishuReplyPayloadSending } from './src/messaging/outbound/outbound';
 import { markGatewayStopping } from './src/card/restart-card-recovery';
+import {
+  clearBackgroundTaskCardTimers,
+  noteRunStarted,
+  observeBackgroundContinuationToolResult,
+  observeBackgroundContinuationToolStart,
+  recordSessionKeyIdentity,
+  scheduleBackgroundTaskCardIdleFinalize,
+} from './src/card/background-task-card';
 import { LarkClient } from './src/core/lark-client';
 import { registerOapiTools } from './src/tools/oapi/index';
 import { registerFeishuMcpDocTools } from './src/tools/mcp/doc/index';
@@ -114,9 +122,11 @@ export {
 export {
   sendTextLark,
   sendCardLark,
+  sendCardByCardIdLark,
   sendMediaLark,
   type SendTextLarkParams,
   type SendCardLarkParams,
+  type SendCardByCardIdLarkParams,
   type SendMediaLarkParams,
 } from './src/messaging/outbound/deliver';
 export { type FeishuChannelData } from './src/messaging/outbound/outbound';
@@ -191,6 +201,7 @@ const plugin = {
     };
     api.on('gateway_stop', () => {
       markGatewayStopping();
+      clearBackgroundTaskCardTimers();
       for (const timer of feedbackRetryTimers) clearTimeout(timer);
       feedbackRetryTimers.clear();
       closeFeedbackStores();
@@ -223,9 +234,15 @@ const plugin = {
     });
     // Cache only run-bound scalar metadata, never prompts or assistant bodies.
     (api as any).on('llm_input', (event: any, ctx: any) => {
+      noteRunStarted({
+        sessionKey: ctx?.sessionKey ?? event?.sessionKey,
+        runId: event?.runId ?? ctx?.runId,
+        sessionId: event?.sessionId ?? ctx?.sessionId,
+      });
       routeLlmMetricsToActiveController('input', event, ctx);
     });
     (api as any).on('llm_output', (event: any, ctx: any) => {
+      recordSessionKeyIdentity(ctx?.sessionKey ?? event?.sessionKey, event?.sessionId ?? ctx?.sessionId);
       routeLlmMetricsToActiveController('output', event, ctx);
     });
     // Strictly synchronous read-only observer: captures non-commentary pre-tool
@@ -252,10 +269,24 @@ const plugin = {
       return evaluateFeishuReplyPayloadSending(event, ctx);
     });
     (api as any).on('agent_end', async (event: any, ctx: any) => {
-      if (event.success) return;
+      const runId = event.runId ?? ctx?.runId;
+      const sessionKey = ctx?.sessionKey ?? event?.sessionKey;
+      if (event.success) {
+        const active = resolveActiveController({
+          runId,
+          sessionKey,
+          channelId: ctx?.channelId ?? 'feishu',
+          trigger: ctx?.trigger,
+          silentExpected: ctx?.silentExpected,
+        });
+        if (!active) {
+          scheduleBackgroundTaskCardIdleFinalize({ sessionKey, runId });
+        }
+        return;
+      }
       await routeAgentEndToActiveController({
-        runId: event.runId ?? ctx?.runId,
-        sessionKey: ctx?.sessionKey,
+        runId,
+        sessionKey,
         error: event.error,
         trigger: ctx?.trigger,
         silentExpected: ctx?.silentExpected,
@@ -263,6 +294,7 @@ const plugin = {
     });
 
     api.on('before_tool_call', (event, ctx) => {
+      observeBackgroundContinuationToolStart(event as any, ctx as any);
       routeToolHookToActiveController('start', event, ctx);
       if (!event.toolName.startsWith('feishu_')) return;
       const paramsPreview = sanitizeParamsForLog(event.params);
@@ -270,6 +302,7 @@ const plugin = {
     });
 
     api.on('after_tool_call', (event, ctx) => {
+      observeBackgroundContinuationToolResult(event as any, ctx as any);
       routeToolHookToActiveController('result', event, ctx);
       const skillEvent = extractSkillReadEvent(event, ctx);
       if (skillEvent) persistSkillEvent(skillEvent);

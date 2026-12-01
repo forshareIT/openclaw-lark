@@ -34,10 +34,21 @@ import {
   peekOutboundSessionRouteHint,
   recordOutboundSessionRouteHint,
 } from '../../card/restart-card-recovery';
+import {
+  deliverBackgroundTaskCard,
+  markRunBackgroundContinuation,
+  resolveSessionIdForKey,
+} from '../../card/background-task-card';
 import { isCommentTarget } from '../../core/comment-target';
 import { isSyntheticTarget } from '../../core/synthetic-target';
 import type { FeishuSendResult } from '../types';
-import { sendCardLark, sendCommentReplyLark, sendMediaLark, sendTextLark } from './deliver';
+import {
+  looksLikeFeishuCardJson,
+  sendCardLark,
+  sendCommentReplyLark,
+  sendMediaLark,
+  sendTextLark,
+} from './deliver';
 import { ensureMention, normalizeOutboundMentions } from './outbound-mention';
 import { currentBotPeerContext } from './bot-peer-context';
 
@@ -282,6 +293,83 @@ export interface ReplyPayloadSendingDecision {
 const SILENT_OUTBOUND_TOKEN_RE = /^NO_REPLY$/i;
 const BARE_CORE_TOOL_FAILURE_RE =
   /^⚠️\s+(?:[^\n]{1,48}?\s+)?(?:Process|Exec|Bash|Read|Write|Edit|Apply Patch|Ls|Find|Grep)\b[^\n]{0,120}\b(?:failed|blocked|timed out)\b[^\n]{0,120}$/iu;
+const INTERNAL_YIELD_DIAGNOSTIC_RE =
+  /^⚠️\s*Turn yielded without a continuation source\.\s*Send a message to resume\.$/i;
+const LEADING_TOOL_EMOJI_RE = /^(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s+)+/u;
+const WRAPPED_MARKDOWN_TOKEN_RE = /^(?:\*\*([^*]+)\*\*|`([^`]+)`|_([^_]+)_)$/;
+const BARE_BLOCK_TOOL_WITH_DETAIL_RE =
+  /^(?:(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s+)?(?:Read|Write|Edit|Apply Patch|Ls|Find|Grep|Process|Exec|Bash|Yield|Sub-agent|Subagents)):\s*(?:\/|~\/|\.\.?\/|[a-z0-9_-]{1,32}\b)[^\n]{0,220}$/iu;
+
+const OPENCLAW_TOOL_SUMMARY_LABELS = new Set([
+  'exec',
+  'yield',
+  'bash',
+  'shell',
+  'process',
+  'background shell',
+  'terminal',
+  'read',
+  'write',
+  'edit',
+  'apply patch',
+  'ls',
+  'find',
+  'grep',
+  'browser',
+  'canvas',
+  'cron',
+  'tool call',
+  'sub-agent',
+  'subagents',
+  'wait for agents',
+  'session status',
+  'session send',
+  'session history',
+  'session search',
+  'sessions',
+  'session settings',
+  'web fetch',
+  'web search',
+  'memory search',
+  'memory get',
+  'pdf',
+  'tts',
+  'view image',
+  'image',
+  'api',
+  'gateway',
+  'plugins',
+  'nodes',
+  'progress card',
+  'structured output',
+  'knowledge record',
+  'knowledge remember',
+  'computer',
+  'mobile ui',
+  'screen',
+  'theme',
+  'portal',
+  'personal instructions',
+  'presence',
+  'attach',
+  'dashboard',
+  'get goal',
+  'create goal',
+  'update goal',
+  'ask user',
+  'secrets',
+  'suggest task',
+  'dismiss task',
+  'skill workshop',
+  'skill library',
+  'openclaw',
+  'github publish',
+  'github identity status',
+  'conversations',
+  'conversation send',
+  'conversation turn',
+  'transcripts',
+]);
 
 /**
  * True when outbound text is solely OpenClaw's internal silent reply token
@@ -291,6 +379,48 @@ export function isSilentOutboundText(text: string | undefined | null): boolean {
   if (typeof text !== 'string') return false;
   const trimmed = text.trim();
   return trimmed.length === 8 && SILENT_OUTBOUND_TOKEN_RE.test(trimmed);
+}
+
+/**
+ * True when outbound text is OpenClaw's internal diagnostic warning emitted
+ * when `sessions_yield` runs alongside a background `exec` watcher (which
+ * OpenClaw does not treat as a yield continuation source).
+ */
+export function isInternalYieldDiagnosticWarning(text: string | undefined | null): boolean {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('\n')) return false;
+  return INTERNAL_YIELD_DIAGNOSTIC_RE.test(trimmed);
+}
+
+/**
+ * True when outbound text is a bare single-line OpenClaw built-in tool label
+ * (e.g. `Exec`, `Yield`, `Process`, `Read`) leaked via `onQueuedFollowupReplyBatch`
+ * as `kind: 'block'` when no active `StreamingCardController` owns the turn.
+ */
+export function isBareOpenClawToolSummaryLabel(text: string | undefined | null): boolean {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('\n') || trimmed.length > 64) return false;
+  let candidate = trimmed.replace(LEADING_TOOL_EMOJI_RE, '').trim();
+  const wrapped = WRAPPED_MARKDOWN_TOKEN_RE.exec(candidate);
+  if (wrapped) {
+    candidate = (wrapped[1] ?? wrapped[2] ?? wrapped[3] ?? '').trim();
+  }
+  if (!candidate) return false;
+  return OPENCLAW_TOOL_SUMMARY_LABELS.has(candidate.toLowerCase());
+}
+
+/**
+ * True when a non-card `block` payload is a raw OpenClaw tool summary line
+ * (either bare label like `Exec`/`Yield` or `Read: /path/...`).
+ */
+export function isNonCardBlockToolSummary(text: string | undefined | null): boolean {
+  if (isBareOpenClawToolSummaryLabel(text)) return true;
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('\n')) return false;
+  return BARE_BLOCK_TOOL_WITH_DETAIL_RE.test(trimmed);
 }
 
 /**
@@ -312,11 +442,13 @@ export function isBareCoreToolFailureWarning(text: string | undefined | null): b
  * 1. Block cross-scope diffusion (e.g., a group or thread session trying to
  *    route a reply to a DM `ou_*` or a different `oc_*` chat).
  * 2. Suppress raw non-card `tool` summary bubbles (`Exec`, `Read: /opt/tiger/...`).
- * 3. Suppress silent `NO_REPLY` tokens and bare non-card core tool-failure
- *    fallback warnings (`⚠️ Process failed`, `⚠️ Exec failed`, etc.).
- * 4. Record short-TTL route hints (sessionKey + threadId) so downstream
- *    `feishuOutbound` preserves strict thread isolation and can update an
- *    interrupted restart card in place.
+ * 3. Suppress silent `NO_REPLY` tokens, internal `Turn yielded without a
+ *    continuation source` diagnostics, bare non-card `block` tool labels
+ *    (`Exec`, `Yield`, `Read: /...`), and bare core tool-failure warnings.
+ * 4. Record short-TTL route hints (sessionKey + threadId + runId + replyKind +
+ *    sessionId) so downstream `feishuOutbound` preserves strict thread isolation,
+ *    recovers interrupted restart cards, and routes background continuations
+ *    through the Mode A live-updating tracker card.
  */
 export function evaluateFeishuReplyPayloadSending(
   event: {
@@ -340,6 +472,7 @@ export function evaluateFeishuReplyPayloadSending(
   if (channel !== 'feishu') return undefined;
 
   const sessionKey = event?.sessionKey ?? ctx?.sessionKey;
+  const runId = event?.runId ?? ctx?.runId;
   const sessionScope = parseFeishuSessionScope(sessionKey);
   const rawConv = ctx?.conversationId?.trim();
   const normalizedTarget = rawConv ? stripFeishuTargetPrefix(rawConv) : null;
@@ -371,7 +504,7 @@ export function evaluateFeishuReplyPayloadSending(
     return { cancel: true, reason: 'feishu_non_card_tool_payload_suppressed' };
   }
 
-  // 3. Silent token & bare non-card core tool-failure warning suppression
+  // 3. Silent token, internal yield diagnostic, leaked block tool label & bare tool-failure suppression
   const payload = event?.payload;
   const hasRichAttachment = Boolean(
     payload?.mediaUrl ||
@@ -383,13 +516,29 @@ export function evaluateFeishuReplyPayloadSending(
       log.info(`reply_payload_sending: suppressed silent NO_REPLY token (session=${sessionKey ?? '-'})`);
       return { cancel: true, reason: 'feishu_silent_reply_token_suppressed' };
     }
-    if (isBareCoreToolFailureWarning(payload.text)) {
-      const activeController = resolveActiveController({
-        runId: event.runId ?? ctx?.runId,
-        sessionKey,
-        channelId: 'feishu',
-      });
-      if (!activeController) {
+    if (isInternalYieldDiagnosticWarning(payload.text)) {
+      markRunBackgroundContinuation({ runId, sessionKey });
+      log.info(
+        `reply_payload_sending: suppressed internal yield diagnostic warning (session=${sessionKey ?? '-'})`,
+      );
+      return { cancel: true, reason: 'feishu_internal_yield_diagnostic_suppressed' };
+    }
+    const activeController = resolveActiveController({
+      runId,
+      sessionKey,
+      channelId: 'feishu',
+    });
+    if (!activeController) {
+      if (
+        isBareOpenClawToolSummaryLabel(payload.text) ||
+        (event?.kind === 'block' && isNonCardBlockToolSummary(payload.text))
+      ) {
+        log.debug(
+          `reply_payload_sending: suppressed leaked non-card tool summary label (kind=${event?.kind ?? '-'}, session=${sessionKey ?? '-'})`,
+        );
+        return { cancel: true, reason: 'feishu_non_card_tool_summary_suppressed' };
+      }
+      if (isBareCoreToolFailureWarning(payload.text)) {
         log.info(
           `reply_payload_sending: suppressed bare non-card core tool failure warning (session=${sessionKey ?? '-'})`,
         );
@@ -405,6 +554,9 @@ export function evaluateFeishuReplyPayloadSending(
       targetId: normalizedTarget ?? sessionScope.targetId,
       sessionKey,
       threadId: sessionScope.threadId,
+      runId,
+      replyKind: event?.kind,
+      sessionId: resolveSessionIdForKey(sessionKey),
     });
   }
 
@@ -498,6 +650,14 @@ export const feishuOutbound: ChannelOutboundAdapter = {
       log.info(`sendText: suppressing silent NO_REPLY token for target=${to}`);
       return { channel: 'feishu', messageId: '', chatId: to };
     }
+    if (isInternalYieldDiagnosticWarning(text)) {
+      log.info(`sendText: suppressing internal yield diagnostic warning for target=${to}`);
+      return { channel: 'feishu', messageId: '', chatId: to };
+    }
+    if (isBareOpenClawToolSummaryLabel(text)) {
+      log.info(`sendText: suppressing bare OpenClaw tool summary label for target=${to}`);
+      return { channel: 'feishu', messageId: '', chatId: to };
+    }
     if (isBareCoreToolFailureWarning(text)) {
       log.info(`sendText: suppressing bare core tool failure warning for target=${to}`);
       return { channel: 'feishu', messageId: '', chatId: to };
@@ -539,6 +699,33 @@ export const feishuOutbound: ChannelOutboundAdapter = {
     if (recovered) {
       return { channel: 'feishu', ...recovered };
     }
+    if (
+      routeHint?.sessionKey &&
+      finalText.trim() &&
+      !looksLikeFeishuCardJson(finalText) &&
+      !resolveActiveController({
+        runId: routeHint.runId,
+        sessionKey: routeHint.sessionKey,
+        channelId: 'feishu',
+      })
+    ) {
+      const tracked = await deliverBackgroundTaskCard({
+        cfg: ctx.cfg,
+        to: ctx.to,
+        text: finalText,
+        accountId: ctx.accountId,
+        replyToMessageId: ctx.replyToMessageId,
+        replyInThread: ctx.replyInThread,
+        threadId: ctx.threadId,
+        sessionKey: routeHint.sessionKey,
+        sessionId: routeHint.sessionId ?? resolveSessionIdForKey(routeHint.sessionKey),
+        runId: routeHint.runId,
+        replyKind: routeHint.replyKind,
+      });
+      if (tracked) {
+        return { channel: 'feishu', ...tracked };
+      }
+    }
     const result = await sendTextLark({ ...ctx, to: ctx.to, text: finalText });
     return { channel: 'feishu', ...result };
   },
@@ -572,7 +759,10 @@ export const feishuOutbound: ChannelOutboundAdapter = {
         : undefined;
     const effectiveThreadInput = explicitThreadStr ?? routeHint?.threadId;
     const ctx = resolveFeishuSendContext({ cfg, to, accountId, replyToId, threadId: effectiveThreadInput });
-    const suppressText = isSilentOutboundText(text) || (!mediaUrl && isBareCoreToolFailureWarning(text));
+    const suppressText =
+      isSilentOutboundText(text) ||
+      isInternalYieldDiagnosticWarning(text) ||
+      (!mediaUrl && (isBareOpenClawToolSummaryLabel(text) || isBareCoreToolFailureWarning(text)));
     if (!mediaUrl && suppressText) {
       log.info(`sendMedia: suppressing non-user-facing text-only outbound payload for target=${to}`);
       return { channel: 'feishu', messageId: '', chatId: to };
@@ -632,7 +822,11 @@ export const feishuOutbound: ChannelOutboundAdapter = {
     const rawText = payload.text ?? '';
     const mediaUrls = payload.mediaUrls?.length ? payload.mediaUrls : payload.mediaUrl ? [payload.mediaUrl] : [];
     const suppressText =
-      isSilentOutboundText(rawText) || (!feishuData?.card && mediaUrls.length === 0 && isBareCoreToolFailureWarning(rawText));
+      isSilentOutboundText(rawText) ||
+      isInternalYieldDiagnosticWarning(rawText) ||
+      (!feishuData?.card &&
+        mediaUrls.length === 0 &&
+        (isBareOpenClawToolSummaryLabel(rawText) || isBareCoreToolFailureWarning(rawText)));
     const text = suppressText ? '' : rawText;
 
     log.info(
@@ -686,6 +880,33 @@ export const feishuOutbound: ChannelOutboundAdapter = {
       });
       if (recovered) {
         return { channel: 'feishu', ...recovered };
+      }
+      if (
+        routeHint?.sessionKey &&
+        text.trim() &&
+        !looksLikeFeishuCardJson(text) &&
+        !resolveActiveController({
+          runId: routeHint.runId,
+          sessionKey: routeHint.sessionKey,
+          channelId: 'feishu',
+        })
+      ) {
+        const tracked = await deliverBackgroundTaskCard({
+          cfg: ctx.cfg,
+          to: ctx.to,
+          text,
+          accountId: ctx.accountId,
+          replyToMessageId: ctx.replyToMessageId,
+          replyInThread: ctx.replyInThread,
+          threadId: ctx.threadId,
+          sessionKey: routeHint.sessionKey,
+          sessionId: routeHint.sessionId ?? resolveSessionIdForKey(routeHint.sessionKey),
+          runId: routeHint.runId,
+          replyKind: routeHint.replyKind,
+        });
+        if (tracked) {
+          return { channel: 'feishu', ...tracked };
+        }
       }
       const result = await sendTextLark({ ...ctx, to: ctx.to, text });
       return { channel: 'feishu', ...result };

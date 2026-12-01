@@ -22,6 +22,7 @@ import type { FeishuGroupConfig, LarkAccount } from '../../core/types';
 import { larkLogger } from '../../core/lark-logger';
 import { ticketElapsed } from '../../core/lark-ticket';
 import { createFeishuReplyDispatcher } from '../../card/reply-dispatcher';
+import { clearBackgroundTaskCard } from '../../card/background-task-card';
 import {
   type InboundQueueLane,
   buildQueueKey,
@@ -663,7 +664,15 @@ export async function dispatchToAgent(params: {
 
   if (isCommand && !shouldDispatchIdleSteerAsNormal) {
     await dispatchSystemCommand(dc, ctxPayload, params.replyToMessageId);
-    // /new and /reset explicitly start a new session — clear pending history
+    // /new and /reset explicitly start a new session — clear pending history and any active background tracker card
+    if (isBareNewOrReset) {
+      clearBackgroundTaskCard({
+        sessionKey: dc.threadSessionKey ?? dc.route.sessionKey,
+        accountId: dc.account.accountId,
+        chatId: dc.ctx.chatId,
+        threadId: dc.ctx.threadId,
+      });
+    }
     if (isBareNewOrReset && dc.isGroup && historyKey && params.chatHistories) {
       clearHistoryEntriesIfEnabled({
         historyMap: params.chatHistories,

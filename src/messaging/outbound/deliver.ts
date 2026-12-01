@@ -286,6 +286,11 @@ function detectCardJson(text: string): Record<string, unknown> | undefined {
   }
 }
 
+export function looksLikeFeishuCardJson(text: string | undefined | null): boolean {
+  if (typeof text !== 'string') return false;
+  return detectCardJson(text) !== undefined;
+}
+
 // ---------------------------------------------------------------------------
 // sendTextLark
 // ---------------------------------------------------------------------------
@@ -432,7 +437,7 @@ export async function sendCardLark(params: SendCardLarkParams): Promise<FeishuSe
   const content = JSON.stringify(card);
 
   try {
-    return await sendImMessage({ client, to, content, msgType: 'interactive', replyToMessageId, replyInThread });
+    return await sendImMessage({ client, to, content, msgType: 'interactive', replyToMessageId, replyInThread, threadId });
   } catch (err) {
     const detail = formatLarkError(err);
     log.error(`sendCardLark failed: ${detail}`);
@@ -447,6 +452,40 @@ export async function sendCardLark(params: SendCardLarkParams): Promise<FeishuSe
       { cause: err },
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// sendCardByCardIdLark
+// ---------------------------------------------------------------------------
+
+/**
+ * Parameters for sending a CardKit entity by `card_id` through the unified
+ * IM sender (`sendImMessage`), preserving `omt_*` topic thread root
+ * resolution and fail-closed thread isolation.
+ */
+export interface SendCardByCardIdLarkParams {
+  /** Plugin configuration. */
+  cfg: ClawdbotConfig;
+  /** Target identifier (chat_id, open_id, or user_id). */
+  to: string;
+  /** CardKit entity ID returned by `createCardEntity`. */
+  cardId: string;
+  /** When set, the card is sent as a threaded reply. */
+  replyToMessageId?: string;
+  /** When true, the reply appears in the thread instead of main chat. */
+  replyInThread?: boolean;
+  /** Thread identifier (`omt_*` or `om_*`) for thread-scoped fail-closed isolation. */
+  threadId?: string;
+  /** Optional account identifier for multi-account setups. */
+  accountId?: string;
+}
+
+export async function sendCardByCardIdLark(params: SendCardByCardIdLarkParams): Promise<FeishuSendResult> {
+  const { cfg, to, cardId, replyToMessageId, replyInThread, threadId, accountId } = params;
+  log.info(`sendCardByCardIdLark: target=${to}, cardId=${cardId}`);
+  const client = LarkClient.fromCfg(cfg, accountId).sdk;
+  const content = JSON.stringify({ type: 'card', data: { card_id: cardId } });
+  return sendImMessage({ client, to, content, msgType: 'interactive', replyToMessageId, replyInThread, threadId });
 }
 
 // ---------------------------------------------------------------------------

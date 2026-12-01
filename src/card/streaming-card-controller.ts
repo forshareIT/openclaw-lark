@@ -9,6 +9,7 @@ import * as lark_logger_1 from '../core/lark-logger.js';
 import * as lark_client_1 from '../core/lark-client.js';
 import * as shutdown_hooks_1 from '../core/shutdown-hooks.js';
 import * as restart_card_recovery_1 from './restart-card-recovery.js';
+import * as background_task_card_1 from './background-task-card.js';
 import * as send_1 from '../messaging/outbound/send.js';
 import * as builder_1 from './builder.js';
 import * as chart_elements_1 from './chart-elements.js';
@@ -711,6 +712,7 @@ class StreamingCardController {
                     ? { contextTokens: data.contextTokens } : {}),
             };
             this.agentSessionId = data.sessionId;
+            (0, background_task_card_1.recordSessionKeyIdentity)(this.deps.sessionKey, data.sessionId);
             return;
         }
         if (!['input', 'output'].includes(data.phase))
@@ -741,6 +743,7 @@ class StreamingCardController {
         // survive a fallback/retry that has not reported its own usage yet.
         this.runFooterMetrics = metrics;
         this.agentSessionId = data.sessionId;
+        (0, background_task_card_1.recordSessionKeyIdentity)(this.deps.sessionKey, data.sessionId);
     }
     resolveNativeToolAttempt(toolCallId) {
         const key = normalizeCorrelationId(toolCallId);
@@ -925,8 +928,10 @@ class StreamingCardController {
             log.warn('footer metrics lookup rejected mismatched session', {runId: this.agentRunId});
             return { sessionId: this.agentSessionId };
         }
-        if (stored?.sessionId)
+        if (stored?.sessionId) {
             this.agentSessionId = stored.sessionId;
+            (0, background_task_card_1.recordSessionKeyIdentity)(this.deps.sessionKey, stored.sessionId);
+        }
         return stored ?? (this.agentSessionId ? {sessionId: this.agentSessionId} : undefined);
     }
     async loadFooterSessionMetrics() {
