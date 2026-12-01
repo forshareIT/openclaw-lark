@@ -57,6 +57,13 @@ function isEventOwnershipValid(ctx: any, data: any) {
   }
   return true;
 }
+async function resolveBotOpenId(ctx: any): Promise<string | undefined> {
+  if (ctx?.lark?.botOpenId) return ctx.lark.botOpenId;
+  if (typeof ctx?.lark?.ensureBotOpenId === 'function') {
+    return await ctx.lark.ensureBotOpenId();
+  }
+  return undefined;
+}
 // ---------------------------------------------------------------------------
 // Message recall handler
 // ---------------------------------------------------------------------------
@@ -102,7 +109,7 @@ async function handleMessageEvent(ctx: any, data: any) {
     // `allowBots='mentions'`, so in groups they require an explicit @-mention
     // of this bot to pass; DMs are pass-through under the default.
     const senderOpenId = event.sender?.sender_id?.open_id;
-    const botOpenId = ctx.lark.botOpenId;
+    const botOpenId = await resolveBotOpenId(ctx);
     if (botOpenId && senderOpenId && senderOpenId === botOpenId) {
       log(`feishu[${accountId}]: drop self-echo message ${event.message?.message_id ?? 'unknown'}`);
       return;
@@ -213,11 +220,11 @@ async function handleMessageEvent(ctx: any, data: any) {
               chatType: event.message?.chat_type || undefined,
               threadId,
             },
-            () =>
+            async () =>
               (0, handler_1.handleFeishuMessage)({
                 cfg: ctx.cfg,
                 event,
-                botOpenId: ctx.lark.botOpenId,
+                botOpenId: (await resolveBotOpenId(ctx)) ?? botOpenId,
                 runtime: ctx.runtime,
                 chatHistories: ctx.chatHistories,
                 accountId,
@@ -282,10 +289,11 @@ async function handleReactionEvent(ctx: any, data: any, action: any = 'created')
     // ---- Pre-resolve real chatId before enqueuing ----
     // The API call (3s timeout) runs outside the queue so it doesn't
     // block the serial chain, and is read-only so ordering is irrelevant.
+    const botOpenId = await resolveBotOpenId(ctx);
     const preResolved = await (0, reaction_handler_1.resolveReactionContext)({
       cfg: ctx.cfg,
       event,
-      botOpenId: ctx.lark.botOpenId,
+      botOpenId,
       runtime: ctx.runtime,
       accountId,
     });
@@ -307,11 +315,11 @@ async function handleReactionEvent(ctx: any, data: any, action: any = 'created')
               chatType: preResolved.chatType,
               threadId: preResolved.threadId,
             },
-            () =>
+            async () =>
               (0, reaction_handler_1.handleFeishuReaction)({
                 cfg: ctx.cfg,
                 event,
-                botOpenId: ctx.lark.botOpenId,
+                botOpenId: (await resolveBotOpenId(ctx)) ?? botOpenId,
                 runtime: ctx.runtime,
                 chatHistories: ctx.chatHistories,
                 accountId,
@@ -364,13 +372,14 @@ async function handleVcMeetingInvitedEvent(ctx: any, data: any) {
     //   fields are missing when we skip.
     const expectedAppId = ctx.lark.account.appId ?? '';
     const eventAppId = event.app_id?.trim() ?? '';
+    const expectedBotOpenId = await resolveBotOpenId(ctx);
     log(
       `feishu[${accountId}]: vc invited event received (ingress=websocket)` +
         `${eventId ? ` event_id=${eventId}` : ''}` +
         `${eventAppId ? ` app_id=${eventAppId}` : ' app_id=<missing>'}` +
         `${expectedAppId ? ` expected_app_id=${expectedAppId}` : ''}` +
         `${invitedBotOpenId ? ` bot_open_id=${invitedBotOpenId}` : ' bot_open_id=<missing>'}` +
-        `${ctx.lark.botOpenId ? ` expected_bot_open_id=${ctx.lark.botOpenId}` : ''}` +
+        `${expectedBotOpenId ? ` expected_bot_open_id=${expectedBotOpenId}` : ''}` +
         `${event.invite_time ? ` invite_time=${event.invite_time}` : ''}` +
         ` meeting_no_present=${meetingNo ? 'true' : 'false'}` +
         ` sender_present=${senderId ? 'true' : 'false'}` +
@@ -384,9 +393,9 @@ async function handleVcMeetingInvitedEvent(ctx: any, data: any) {
       log(`feishu[${accountId}]: vc invited event missing inviter identity, skipping`);
       return;
     }
-    if (ctx.lark.botOpenId && invitedBotOpenId && invitedBotOpenId !== ctx.lark.botOpenId) {
+    if (expectedBotOpenId && invitedBotOpenId && invitedBotOpenId !== expectedBotOpenId) {
       log(
-        `feishu[${accountId}]: vc invited event for another bot, expected=${ctx.lark.botOpenId}, got=${invitedBotOpenId}, skipping`,
+        `feishu[${accountId}]: vc invited event for another bot, expected=${expectedBotOpenId}, got=${invitedBotOpenId}, skipping`,
       );
       return;
     }
@@ -395,7 +404,7 @@ async function handleVcMeetingInvitedEvent(ctx: any, data: any) {
     // second invitation yields a new event_id even for the same meeting/bot.
     // Fallback to (meeting_no, bot) only when event_id is absent so older
     // payload shapes still remain deduplicated.
-    const dedupBotKey = ctx.lark.botOpenId ?? invitedBotOpenId ?? 'no-bot';
+    const dedupBotKey = expectedBotOpenId ?? invitedBotOpenId ?? 'no-bot';
     const dedupKey = eventId ? `vc-invited:by-event:${eventId}` : `vc-invited:by-meeting:${meetingNo}:${dedupBotKey}`;
     if (!ctx.messageDedup.tryRecord(dedupKey, accountId)) {
       log(`feishu[${accountId}]: duplicate vc invited event detected, skipping`);
@@ -449,10 +458,11 @@ async function handleCommentEvent(ctx: any, data: any) {
       return;
     }
     // Dispatch the comment event (no queue serialization needed for comment threads)
+    const botOpenId = await resolveBotOpenId(ctx);
     await (0, comment_handler_1.handleFeishuCommentEvent)({
       cfg: ctx.cfg,
       event: parsed,
-      botOpenId: ctx.lark.botOpenId,
+      botOpenId,
       runtime: ctx.runtime,
       chatHistories: ctx.chatHistories,
       accountId,

@@ -117,12 +117,19 @@ async function monitorSingleAccount(params: {
         handleCardActionEvent(ctx, data)) as any,
     },
     abortSignal,
+    onReady: () => {
+      if (lark.botOpenId) {
+        log(`feishu[${accountId}]: bot open_id resolved: ${lark.botOpenId}`);
+      } else {
+        error(`feishu[${accountId}]: bot open_id unresolved at startup; will lazily retry on inbound events`);
+      }
+      log(`feishu[${accountId}]: WebSocket client started`);
+      mlog.info(`websocket started for account ${accountId}`);
+    },
   });
 
-  // startWS resolves when abortSignal fires — probe result is logged inside startWS.
-  log(`feishu[${accountId}]: bot open_id resolved: ${lark.botOpenId ?? 'unknown'}`);
-  log(`feishu[${accountId}]: WebSocket client started`);
-  mlog.info(`websocket started for account ${accountId}`);
+  log(`feishu[${accountId}]: WebSocket client stopped`);
+  mlog.info(`websocket stopped for account ${accountId}`);
 }
 
 // ---------------------------------------------------------------------------

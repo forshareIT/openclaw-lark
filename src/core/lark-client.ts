@@ -114,6 +114,29 @@ function credentialsEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
+const PROBE_REQUEST_TIMEOUT_MS = 10_000;
+const STARTUP_PROBE_RETRY_DELAYS_MS = [500, 1500] as const;
+const DEFAULT_ENSURE_BOT_OPEN_ID_COOLDOWN_MS = 10_000;
+
+function normalizeNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export class LarkClient {
   readonly account: LarkAccount;
 
@@ -123,6 +146,8 @@ export class LarkClient {
   private _botName: string | undefined;
   private _lastProbeResult: FeishuProbeResult | null = null;
   private _lastProbeAt = 0;
+  private _botOpenIdInflight: Promise<string | undefined> | null = null;
+  private _lastEnsureFailureAt = 0;
 
   /** Attached message deduplicator — disposed together with the client. */
   messageDedup: MessageDedup | null = null;
@@ -261,7 +286,8 @@ export class LarkClient {
   // ---- Bot identity ----------------------------------------------------------
 
   /**
-   * Probe bot identity via the `bot/v1/openclaw_bot/ping` API.
+   * Probe bot identity via `bot/v1/openclaw_bot/ping`, falling back to the
+   * official `bot/v3/info` endpoint if ping fails or omits `botID`.
    * Results are cached on the instance for subsequent access via
    * `botOpenId` / `botName`.
    */
@@ -276,29 +302,60 @@ export class LarkClient {
       return { ok: false, error: 'missing credentials (appId, appSecret)' };
     }
 
+    const needBotInfo = opts?.needBotInfo ?? true;
+    let pingOk = false;
+    let pingError: string | undefined;
+    let resolvedBotOpenId: string | undefined;
+    let resolvedBotName: string | undefined;
+
     try {
-      const needBotInfo = opts?.needBotInfo ?? true;
       const res = await (this.sdk as any).request({
         method: 'POST',
         url: '/open-apis/bot/v1/openclaw_bot/ping',
         data: { needBotInfo },
+        timeout: PROBE_REQUEST_TIMEOUT_MS,
       });
 
-      if (res.code !== 0) {
-        const result: FeishuProbeResult = {
-          ok: false,
-          appId: this.account.appId,
-          error: `API error: ${res.msg || `code ${res.code}`}`,
-        };
-        this._lastProbeResult = result;
-        this._lastProbeAt = Date.now();
-        return result;
+      if (res?.code === 0) {
+        pingOk = true;
+        const botInfo = res.data?.pingBotInfo;
+        resolvedBotOpenId = normalizeNonEmptyString(botInfo?.botID);
+        resolvedBotName = normalizeNonEmptyString(botInfo?.botName);
+      } else {
+        pingError = `API error: ${res?.msg || `code ${res?.code}`}`;
       }
+    } catch (err) {
+      pingError = err instanceof Error ? err.message : String(err);
+    }
 
-      const botInfo = res.data?.pingBotInfo;
-      this._botOpenId = botInfo?.botID;
-      this._botName = botInfo?.botName;
+    let usedFallback = false;
+    let fallbackError: string | undefined;
+    if (!pingOk || (needBotInfo && !resolvedBotOpenId)) {
+      const fallback = await this.probeViaBotInfo();
+      if (fallback.ok) {
+        usedFallback = true;
+        resolvedBotOpenId = fallback.botOpenId ?? resolvedBotOpenId;
+        resolvedBotName = fallback.botName ?? resolvedBotName;
+      } else {
+        fallbackError = fallback.error;
+      }
+    }
 
+    if (resolvedBotOpenId) {
+      this._botOpenId = resolvedBotOpenId;
+    }
+    if (resolvedBotName) {
+      this._botName = resolvedBotName;
+    }
+
+    if (pingOk || usedFallback) {
+      if (usedFallback && !pingOk) {
+        log.warn(`bot probe ping failed (${pingError}); recovered bot identity via bot/v3/info`, {
+          accountId: this.accountId,
+          botOpenId: this._botOpenId,
+          botName: this._botName,
+        });
+      }
       const result: FeishuProbeResult = {
         ok: true,
         appId: this.account.appId,
@@ -308,16 +365,75 @@ export class LarkClient {
       this._lastProbeResult = result;
       this._lastProbeAt = Date.now();
       return result;
-    } catch (err) {
-      const result: FeishuProbeResult = {
-        ok: false,
-        appId: this.account.appId,
-        error: err instanceof Error ? err.message : String(err),
-      };
-      this._lastProbeResult = result;
-      this._lastProbeAt = Date.now();
-      return result;
     }
+
+    const combinedError =
+      pingError && fallbackError
+        ? `${pingError}; fallback: ${fallbackError}`
+        : (pingError ?? fallbackError ?? 'probe failed');
+    log.warn(`bot identity probe failed: ${combinedError}`, {
+      accountId: this.accountId,
+    });
+    const result: FeishuProbeResult = {
+      ok: false,
+      appId: this.account.appId,
+      error: combinedError,
+    };
+    this._lastProbeResult = result;
+    this._lastProbeAt = Date.now();
+    return result;
+  }
+
+  /**
+   * Ensure `botOpenId` is populated. Returns immediately when cached;
+   * otherwise runs a coalesced, cooldown-throttled `probe()` so a transient
+   * startup outage self-heals on the next inbound event instead of leaving
+   * group `@bot` mention detection permanently broken.
+   */
+  async ensureBotOpenId(opts?: { cooldownMs?: number }): Promise<string | undefined> {
+    if (this._botOpenId) {
+      return this._botOpenId;
+    }
+    if (this._botOpenIdInflight) {
+      return this._botOpenIdInflight;
+    }
+
+    const cooldownMs = opts?.cooldownMs ?? DEFAULT_ENSURE_BOT_OPEN_ID_COOLDOWN_MS;
+    if (cooldownMs > 0 && this._lastEnsureFailureAt > 0 && Date.now() - this._lastEnsureFailureAt < cooldownMs) {
+      return undefined;
+    }
+
+    const inflight = (async () => {
+      try {
+        const result = await this.probe({ needBotInfo: true });
+        if (this._botOpenId) {
+          this._lastEnsureFailureAt = 0;
+          log.info(`lazily recovered bot open_id: ${this._botOpenId}`, {
+            accountId: this.accountId,
+            botName: this._botName,
+          });
+          return this._botOpenId;
+        }
+        this._lastEnsureFailureAt = Date.now();
+        log.warn(`lazy bot open_id recovery failed: ${result.error ?? 'empty botOpenId'}`, {
+          accountId: this.accountId,
+        });
+        return undefined;
+      } catch (err) {
+        this._lastEnsureFailureAt = Date.now();
+        log.warn(`lazy bot open_id recovery threw: ${err instanceof Error ? err.message : String(err)}`, {
+          accountId: this.accountId,
+        });
+        return undefined;
+      } finally {
+        if (this._botOpenIdInflight === inflight) {
+          this._botOpenIdInflight = null;
+        }
+      }
+    })();
+
+    this._botOpenIdInflight = inflight;
+    return inflight;
   }
 
   /** Cached bot open_id (available after `probe()` or `startWS()`). */
@@ -335,17 +451,26 @@ export class LarkClient {
   /**
    * Start WebSocket event monitoring.
    *
-   * Flow: probe bot identity → EventDispatcher → WSClient → start.
+   * Flow: probe bot identity (with startup retry + fallback) → EventDispatcher
+   * → WSClient → onReady → start.
    * The returned Promise resolves when `abortSignal` fires.
    */
   async startWS(opts: {
     handlers: Record<string, (data: unknown) => Promise<void>>;
     abortSignal?: AbortSignal;
     autoProbe?: boolean;
+    startupProbeRetryDelaysMs?: readonly number[];
+    onReady?: () => void;
   }): Promise<void> {
-    const { handlers, abortSignal, autoProbe = true } = opts;
+    const { handlers, abortSignal, autoProbe = true, startupProbeRetryDelaysMs, onReady } = opts;
 
-    if (autoProbe) await this.probe();
+    if (autoProbe) {
+      await this.probeStartupIdentity(abortSignal, startupProbeRetryDelaysMs);
+    }
+
+    if (abortSignal?.aborted) {
+      return;
+    }
 
     const dispatcher = new Lark.EventDispatcher({
       encryptKey: this.account.encryptKey ?? '',
@@ -389,6 +514,7 @@ export class LarkClient {
       return origHandleEventData(data);
     };
 
+    onReady?.();
     await this.waitForAbort(dispatcher, abortSignal);
   }
 
@@ -418,10 +544,86 @@ export class LarkClient {
   /** Disconnect + remove from cache. */
   dispose(): void {
     this.disconnect();
+    this._botOpenIdInflight = null;
+    this._lastEnsureFailureAt = 0;
     cache.delete(this.accountId);
   }
 
   // ---- Private helpers -------------------------------------------------------
+
+  /** Fallback bot identity probe via official `GET /open-apis/bot/v3/info`. */
+  private async probeViaBotInfo(): Promise<{
+    ok: boolean;
+    botOpenId?: string;
+    botName?: string;
+    error?: string;
+  }> {
+    try {
+      const res = await (this.sdk as any).request({
+        method: 'GET',
+        url: '/open-apis/bot/v3/info',
+        timeout: PROBE_REQUEST_TIMEOUT_MS,
+      });
+      if (res?.code !== 0) {
+        return {
+          ok: false,
+          error: `bot/v3/info API error: ${res?.msg || `code ${res?.code}`}`,
+        };
+      }
+      const bot = res?.bot ?? res?.data?.bot;
+      const botOpenId = normalizeNonEmptyString(bot?.open_id);
+      const botName = normalizeNonEmptyString(bot?.app_name);
+      if (!botOpenId) {
+        return {
+          ok: false,
+          botName,
+          error: 'bot/v3/info returned empty bot.open_id',
+        };
+      }
+      return { ok: true, botOpenId, botName };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `bot/v3/info error: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  /**
+   * Startup bot identity probe with bounded retries so transient TLS/network
+   * glitches at process boot do not leave `botOpenId` undefined.
+   */
+  private async probeStartupIdentity(
+    abortSignal?: AbortSignal,
+    retryDelaysMs: readonly number[] = STARTUP_PROBE_RETRY_DELAYS_MS,
+  ): Promise<void> {
+    const maxAttempts = retryDelaysMs.length + 1;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (abortSignal?.aborted) return;
+      const result = await this.probe({ needBotInfo: true });
+      if (this._botOpenId) {
+        log.info(`startup bot open_id resolved: ${this._botOpenId}`, {
+          accountId: this.accountId,
+          botName: this._botName,
+          attempt,
+        });
+        return;
+      }
+      if (attempt < maxAttempts) {
+        const delayMs = retryDelaysMs[attempt - 1] ?? 0;
+        log.warn(
+          `startup bot identity probe attempt ${attempt}/${maxAttempts} did not resolve botOpenId (${result.error ?? 'empty botOpenId'}); retrying in ${delayMs}ms`,
+          { accountId: this.accountId },
+        );
+        await sleepWithAbort(delayMs, abortSignal);
+      } else {
+        log.warn(
+          `startup bot identity probe failed after ${maxAttempts} attempts (${result.error ?? 'empty botOpenId'}); will lazily recover botOpenId on inbound events`,
+          { accountId: this.accountId },
+        );
+      }
+    }
+  }
 
   /** Assert credentials exist or throw. */
   private requireCredentials(): { appId: string; appSecret: string } {
