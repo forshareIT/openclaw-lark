@@ -182,7 +182,7 @@ describe("StreamingCardController transport resilience", () => {
   });
 
   it("does not retry or send a fallback reply card when the target message was recalled/unavailable", async () => {
-    const ctrl = makeController();
+    const ctrl = makeController({ replyToMessageId: "om_src_recalled_unique" });
     await ctrl.onDeliver({ text: "不应发送的兜底内容" }, "final");
     ctrl.markFullyComplete();
 
@@ -194,5 +194,70 @@ describe("StreamingCardController transport resilience", () => {
     expect(cardkitMocks.setCardStreamingMode).toHaveBeenCalledTimes(1);
     expect(cardkitMocks.updateCardKitCard).not.toHaveBeenCalled();
     expect(sendMocks.sendCardFeishu).not.toHaveBeenCalled();
+  });
+
+  it("falls back streaming_content to cardElement.update after Feishu 10-min streaming expiry (300309) without stopping live progress", async () => {
+    const ctrl = makeController({ replyToMessageId: "om_src_300309_1" });
+    ctrl.lastFlushedNativeStatus = ctrl.buildNativeProgressText();
+    ctrl.progress.completedText = "第一阶段进展：依赖已同步完成。";
+
+    const closedErr = new CardKitApiError({
+      api: "cardElement.content",
+      code: 300309,
+      msg: "ErrMsg: streaming mode is closed;",
+      context: "seq=11",
+    });
+    cardkitMocks.streamCardContent.mockRejectedValueOnce(closedErr);
+
+    await ctrl.performFlush();
+
+    // CardKit stays alive; streamingModeClosed flips true; immediate fallback delivered the text via updateCardKitElement
+    expect(ctrl.cardKit.cardKitCardId).toBe("card_v2_1");
+    expect(ctrl.cardKit.streamingModeClosed).toBe(true);
+    expect(cardkitMocks.streamCardContent).toHaveBeenCalledTimes(1);
+    const streamingUpdateCalls = cardkitMocks.updateCardKitElement.mock.calls.filter(
+      (c) => c[0].elementId === "streaming_content",
+    );
+    expect(streamingUpdateCalls).toHaveLength(1);
+    expect(streamingUpdateCalls[0]![0].element.content).toContain("第一阶段进展");
+    expect(streamingUpdateCalls[0]![0].sequence).toBe(12);
+
+    // Subsequent progress update goes straight to updateCardKitElement (never calls streamCardContent again)
+    ctrl.progress.completedText = "第二阶段进展：正在审批提交。";
+    await ctrl.performFlush();
+    expect(cardkitMocks.streamCardContent).toHaveBeenCalledTimes(1);
+    const streamingUpdateCalls2 = cardkitMocks.updateCardKitElement.mock.calls.filter(
+      (c) => c[0].elementId === "streaming_content",
+    );
+    expect(streamingUpdateCalls2).toHaveLength(2);
+    expect(streamingUpdateCalls2[1]![0].element.content).toContain("第二阶段进展");
+
+    // On terminal completion, skips redundant setCardStreamingMode(false) and updates final card cleanly
+    await ctrl.onDeliver({ text: "全部步骤完成。" }, "final");
+    ctrl.markFullyComplete();
+    await ctrl.onIdle();
+    expect(cardkitMocks.setCardStreamingMode).not.toHaveBeenCalled();
+    expect(cardkitMocks.updateCardKitCard).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(cardkitMocks.updateCardKitCard.mock.calls[0]![0].card)).toContain("全部步骤完成。");
+  });
+
+  it("still preserves originalCardKitCardId if updateCardKitElement itself fails with 300309", async () => {
+    const ctrl = makeController({ replyToMessageId: "om_src_300309_2" });
+    ctrl.lastFlushedNativeStatus = ctrl.buildNativeProgressText();
+    ctrl.progress.completedText = "进展文案";
+    const closedErr = new CardKitApiError({
+      api: "cardElement.content",
+      code: 300309,
+      msg: "ErrMsg: streaming mode is closed;",
+      context: "seq=11",
+    });
+    cardkitMocks.streamCardContent.mockRejectedValueOnce(closedErr);
+    cardkitMocks.updateCardKitElement.mockRejectedValueOnce(closedErr);
+
+    await ctrl.performFlush();
+    expect(cardkitMocks.streamCardContent).toHaveBeenCalledTimes(1);
+    expect(cardkitMocks.updateCardKitElement).toHaveBeenCalledTimes(1);
+    expect(ctrl.cardKit.cardKitCardId).toBeNull();
+    expect(ctrl.cardKit.originalCardKitCardId).toBe("card_v2_1");
   });
 });

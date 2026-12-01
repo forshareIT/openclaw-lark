@@ -600,6 +600,7 @@ class StreamingCardController {
         originalCardKitCardId: null,
         cardKitSequence: 0,
         cardMessageId: null,
+        streamingModeClosed: false,
     };
     consecutiveStreamTransportFailures = 0;
     text = {
@@ -2888,20 +2889,60 @@ class StreamingCardController {
                     }
                 }
                 if (resolvedText !== this.text.lastFlushedText) {
-                    const prevSeq = this.cardKit.cardKitSequence;
-                    this.cardKit.cardKitSequence += 1;
-                    log.debug('flushCardUpdate: answer seq bump', {
-                        seqBefore: prevSeq,
-                        seqAfter: this.cardKit.cardKitSequence,
-                    });
-                    await (0, cardkit_1.streamCardContent)({
-                        cfg: this.deps.cfg,
-                        cardId: this.cardKit.cardKitCardId,
-                        elementId: builder_1.STREAMING_ELEMENT_ID,
-                        content: optimizedText,
-                        sequence: this.cardKit.cardKitSequence,
-                        accountId: this.deps.accountId,
-                    });
+                    const updateStreamingElement = async () => {
+                        const prevUpdateSeq = this.cardKit.cardKitSequence;
+                        this.cardKit.cardKitSequence += 1;
+                        log.debug('flushCardUpdate: streaming element update via cardElement.update', {
+                            seqBefore: prevUpdateSeq,
+                            seqAfter: this.cardKit.cardKitSequence,
+                        });
+                        await (0, cardkit_1.updateCardKitElement)({
+                            cfg: this.deps.cfg,
+                            cardId: this.cardKit.cardKitCardId,
+                            elementId: builder_1.STREAMING_ELEMENT_ID,
+                            element: {
+                                tag: 'markdown',
+                                content: optimizedText || ' ',
+                                text_align: 'left',
+                                text_size: 'normal_v2',
+                                margin: '0px 0px 0px 0px',
+                                element_id: builder_1.STREAMING_ELEMENT_ID,
+                            },
+                            sequence: this.cardKit.cardKitSequence,
+                            accountId: this.deps.accountId,
+                        });
+                    };
+                    if (this.cardKit.streamingModeClosed) {
+                        await updateStreamingElement();
+                    }
+                    else {
+                        const prevSeq = this.cardKit.cardKitSequence;
+                        this.cardKit.cardKitSequence += 1;
+                        log.debug('flushCardUpdate: answer seq bump', {
+                            seqBefore: prevSeq,
+                            seqAfter: this.cardKit.cardKitSequence,
+                        });
+                        try {
+                            await (0, cardkit_1.streamCardContent)({
+                                cfg: this.deps.cfg,
+                                cardId: this.cardKit.cardKitCardId,
+                                elementId: builder_1.STREAMING_ELEMENT_ID,
+                                content: optimizedText,
+                                sequence: this.cardKit.cardKitSequence,
+                                accountId: this.deps.accountId,
+                            });
+                        }
+                        catch (streamErr) {
+                            if ((0, api_error_1.extractLarkApiCode)(streamErr) !== 300309) {
+                                throw streamErr;
+                            }
+                            this.cardKit.streamingModeClosed = true;
+                            log.info('flushCardUpdate: streaming mode closed by Feishu (300309), switching streaming_content updates to cardElement.update while keeping live progress active', {
+                                seq: this.cardKit.cardKitSequence,
+                            });
+                            await updateStreamingElement();
+                        }
+                    }
                     this.text.lastFlushedText = resolvedText;
                 }
                 this.consecutiveStreamTransportFailures = 0;
@@ -3011,7 +3052,9 @@ class StreamingCardController {
     async throttledCardUpdate() {
         if (this.guard.shouldSkip('throttledCardUpdate'))
             return;
-        const throttleMs = this.cardKit.cardKitCardId ? reply_dispatcher_types_1.THROTTLE_CONSTANTS.CARDKIT_MS : reply_dispatcher_types_1.THROTTLE_CONSTANTS.PATCH_MS;
+        const throttleMs = this.cardKit.cardKitCardId && !this.cardKit.streamingModeClosed
+            ? reply_dispatcher_types_1.THROTTLE_CONSTANTS.CARDKIT_MS
+            : reply_dispatcher_types_1.THROTTLE_CONSTANTS.PATCH_MS;
         await this.flush.throttledUpdate(throttleMs);
     }
     // ---- Tool-use status streaming (pre-answer phase) ----
@@ -3086,6 +3129,13 @@ class StreamingCardController {
         }
     }
     async closeStreamingMode(cardId, label) {
+        if (this.cardKit.streamingModeClosed) {
+            log.debug(`${label}: skipping closeStreamingMode (already closed by Feishu)`, {
+                cardId,
+                sequence: this.cardKit.cardKitSequence,
+            });
+            return;
+        }
         await this.runWithTransientTransportRetry(`${label}.closeStreamingMode`, async (attempt) => {
             const seqBeforeClose = this.cardKit.cardKitSequence;
             this.cardKit.cardKitSequence += 1;
@@ -3102,11 +3152,13 @@ class StreamingCardController {
                     sequence: this.cardKit.cardKitSequence,
                     accountId: this.deps.accountId,
                 });
+                this.cardKit.streamingModeClosed = true;
             }
             catch (err) {
                 const apiCode = (0, api_error_1.extractLarkApiCode)(err);
                 if (apiCode !== 300309)
                     throw err;
+                this.cardKit.streamingModeClosed = true;
                 log.info(`${label}: streaming mode was already closed by Feishu`, {
                     apiCode,
                     sequence: this.cardKit.cardKitSequence,
