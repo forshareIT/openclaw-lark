@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { dispatchReplyWithBufferedBlockDispatcherMock, sendMessageFeishuMock } = vi.hoisted(() => ({
-  dispatchReplyWithBufferedBlockDispatcherMock: vi.fn(),
-  sendMessageFeishuMock: vi.fn().mockResolvedValue({}),
-}));
+const { dispatchReplyWithBufferedBlockDispatcherMock, sendMessageFeishuMock, addReactionFeishuMock } = vi.hoisted(
+  () => ({
+    dispatchReplyWithBufferedBlockDispatcherMock: vi.fn(),
+    sendMessageFeishuMock: vi.fn().mockResolvedValue({}),
+    addReactionFeishuMock: vi.fn().mockResolvedValue({ reactionId: 'react_1' }),
+  }),
+);
 
 vi.mock('../src/core/lark-client', () => ({
   LarkClient: {
@@ -18,7 +21,7 @@ vi.mock('../src/core/lark-client', () => ({
 }));
 
 vi.mock('../src/core/lark-logger', () => ({
-  larkLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
+  larkLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
 }));
 
 vi.mock('../src/core/lark-ticket', () => ({
@@ -37,17 +40,25 @@ vi.mock('../src/messaging/outbound/send', () => ({
   sendMessageFeishu: sendMessageFeishuMock,
 }));
 
+vi.mock('../src/messaging/outbound/reactions', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/messaging/outbound/reactions')>();
+  return {
+    ...actual,
+    addReactionFeishu: addReactionFeishuMock,
+  };
+});
+
 vi.mock('../src/messaging/inbound/dispatch-builders', () => ({
   buildInboundPayload: vi.fn(),
 }));
 
 import { dispatchSystemCommand } from '../src/messaging/inbound/dispatch-commands';
 
-function createDispatchContext(content: string) {
+function createDispatchContext(content: string, overrides?: { chatId?: string; messageId?: string }) {
   return {
     ctx: {
-      chatId: 'chat-1',
-      messageId: 'om_msg_1',
+      chatId: overrides?.chatId ?? 'oc_chat_1',
+      messageId: overrides?.messageId ?? 'om_msg_1',
       senderId: 'ou_sender_1',
       content,
     },
@@ -137,5 +148,107 @@ describe('dispatchSystemCommand', () => {
         text: 'Help text',
       }),
     );
+    expect(addReactionFeishuMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['/steer 顺便查下昨天的数据', '/tell 直接给结论', '/steer@bill_bot 改查 RDS'])(
+    'adds Feishu Get (了解) reaction without extra text reply when %s is injected into active run',
+    async (command) => {
+      dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+        queuedFinal: false,
+        counts: { tool: 0, block: 0, final: 0 },
+        deferredToActiveRun: 'steer',
+      });
+
+      await dispatchSystemCommand(createDispatchContext(command), {} as never, undefined);
+
+      expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+      expect(addReactionFeishuMock).toHaveBeenCalledTimes(1);
+      expect(addReactionFeishuMock).toHaveBeenCalledWith({
+        cfg: {},
+        messageId: 'om_msg_1',
+        emojiType: 'Get',
+        accountId: 'default',
+      });
+    },
+  );
+
+  it('sanitizes synthetic messageId suffixes before adding Get reaction', async () => {
+    dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+      deferredToActiveRun: 'steer',
+    });
+
+    await dispatchSystemCommand(
+      createDispatchContext('/steer 补充条件', { messageId: 'om_msg_2:suffix' }),
+      {} as never,
+      undefined,
+    );
+
+    expect(addReactionFeishuMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messageId: 'om_msg_2',
+        emojiType: 'Get',
+      }),
+    );
+  });
+
+  it('does not add Get reaction when /steer delivers a reply (usage or idle fallback) or is not steered', async () => {
+    // 1. Bare /steer returns usage text (delivered=true)
+    dispatchReplyWithBufferedBlockDispatcherMock.mockImplementationOnce(
+      async (params: {
+        dispatcherOptions: {
+          deliver: (payload: { text?: string }, info: { kind: 'tool' | 'final' | 'block' }) => Promise<void>;
+        };
+      }) => {
+        await params.dispatcherOptions.deliver({ text: 'Usage: /steer <message>' }, { kind: 'final' });
+        return { queuedFinal: true, counts: { tool: 0, block: 0, final: 1 } };
+      },
+    );
+    await dispatchSystemCommand(createDispatchContext('/steer'), {} as never, undefined);
+
+    // 2. Unauthorized /steer is silently dropped without deferredToActiveRun
+    dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+    });
+    await dispatchSystemCommand(createDispatchContext('/steer 越权指令'), {} as never, undefined);
+
+    // 3. Non-steer system command with delivered=false
+    dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+    });
+    await dispatchSystemCommand(createDispatchContext('/status'), {} as never, undefined);
+
+    expect(addReactionFeishuMock).not.toHaveBeenCalled();
+  });
+
+  it('skips Get reaction on comment or synthetic targets and swallows reaction API failures gracefully', async () => {
+    dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+      deferredToActiveRun: 'steer',
+    });
+    await dispatchSystemCommand(
+      createDispatchContext('/steer 评论区测试', { chatId: 'comment:doc_1:reply_1' }),
+      {} as never,
+      undefined,
+    );
+    expect(addReactionFeishuMock).not.toHaveBeenCalled();
+
+    dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+      deferredToActiveRun: 'steer',
+    });
+    addReactionFeishuMock.mockRejectedValueOnce(new Error('network error'));
+
+    await expect(
+      dispatchSystemCommand(createDispatchContext('/steer 容错测试'), {} as never, undefined),
+    ).resolves.toBeUndefined();
+    expect(addReactionFeishuMock).toHaveBeenCalledTimes(1);
+    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
   });
 });

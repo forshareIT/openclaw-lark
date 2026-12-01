@@ -50,6 +50,7 @@ export const FeishuEmoji = {
   FROWN: 'FROWN',
   BLUSH: 'BLUSH',
   OK: 'OK',
+  GET: 'Get',
   CLAP: 'CLAP',
   FIREWORKS: 'FIREWORKS',
   PARTY: 'PARTY',

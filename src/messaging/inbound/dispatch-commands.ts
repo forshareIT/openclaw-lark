@@ -10,9 +10,16 @@
 import * as lark_logger_1 from '../../core/lark-logger.js';
 import * as lark_ticket_1 from '../../core/lark-ticket.js';
 import * as reply_dispatcher_1 from '../../card/reply-dispatcher.js';
+import * as abort_detect_1 from '../../channel/abort-detect.js';
+import * as comment_target_1 from '../../core/comment-target.js';
+import * as synthetic_target_1 from '../../core/synthetic-target.js';
+import * as feishu_message_id_1 from '../../core/feishu-message-id.js';
+import * as message_unavailable_1 from '../../core/message-unavailable.js';
+import * as reactions_1 from '../outbound/reactions.js';
 import * as send_1 from '../outbound/send.js';
 import * as dispatch_builders_1 from './dispatch-builders.js';
 const log = (0, lark_logger_1.larkLogger)('inbound/dispatch-commands');
+const STEER_ACK_EMOJI_TYPE = reactions_1.FeishuEmoji.GET;
 // ---------------------------------------------------------------------------
 // Permission error notification
 // ---------------------------------------------------------------------------
@@ -85,6 +92,41 @@ async function dispatchPermissionNotification(dc: any, permissionError: any, rep
 // ---------------------------------------------------------------------------
 // System command dispatch
 // ---------------------------------------------------------------------------
+async function acknowledgeSteerWithReaction(dc: any, replyToMessageId: any) {
+  if ((0, comment_target_1.isCommentTarget)(dc.ctx?.chatId) || (0, synthetic_target_1.isSyntheticTarget)(dc.ctx?.chatId)) {
+    return;
+  }
+  const targetMessageId =
+    (0, feishu_message_id_1.sanitizeFeishuMessageId)(replyToMessageId) ??
+    (0, feishu_message_id_1.sanitizeFeishuMessageId)(dc.ctx?.messageId);
+  if (!targetMessageId) {
+    return;
+  }
+  try {
+    await (0, message_unavailable_1.runWithMessageUnavailableGuard)({
+      messageId: targetMessageId,
+      operation: `im.messageReaction.create(steer-ack:${STEER_ACK_EMOJI_TYPE})`,
+      fn: () =>
+        (0, reactions_1.addReactionFeishu)({
+          cfg: dc.accountScopedCfg,
+          messageId: targetMessageId,
+          emojiType: STEER_ACK_EMOJI_TYPE,
+          accountId: dc.account.accountId,
+        }),
+    });
+    dc.log(`feishu[${dc.account.accountId}]: added steer ack reaction (${STEER_ACK_EMOJI_TYPE}) on ${targetMessageId}`);
+    log.info(`added steer ack reaction (${STEER_ACK_EMOJI_TYPE}) on ${targetMessageId}`);
+  } catch (err: any) {
+    if ((0, message_unavailable_1.isMessageUnavailableError)(err)) {
+      log.debug(`skip steer ack reaction for unavailable message`, { messageId: targetMessageId });
+      return;
+    }
+    log.warn(`failed to add steer ack reaction (${STEER_ACK_EMOJI_TYPE}) on ${targetMessageId}: ${String(err)}`);
+    dc.log(
+      `feishu[${dc.account.accountId}]: failed to add steer ack reaction (${STEER_ACK_EMOJI_TYPE}) on ${targetMessageId}: ${String(err)}`,
+    );
+  }
+}
 /**
  * Dispatch a system command (/help, /reset, etc.) via plain-text delivery.
  * No streaming card, no "Processing..." state.
@@ -94,7 +136,7 @@ async function dispatchSystemCommand(dc: any, ctxPayload: any, replyToMessageId:
   const suppressToolDetails = isLifecycleSessionCommand(dc.ctx.content);
   dc.log(`feishu[${dc.account.accountId}]: detected system command, using plain-text dispatch`);
   log.info('system command detected, plain-text dispatch');
-  await dc.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
+  const dispatchResult = await dc.core.channel.reply.dispatchReplyWithBufferedBlockDispatcher({
     ctx: ctxPayload,
     cfg: dc.accountScopedCfg,
     dispatcherOptions: {
@@ -125,8 +167,19 @@ async function dispatchSystemCommand(dc: any, ctxPayload: any, replyToMessageId:
     },
     replyOptions: {},
   });
-  dc.log(`feishu[${dc.account.accountId}]: system command dispatched (delivered=${delivered})`);
-  log.info(`system command dispatched (delivered=${delivered}, elapsed=${(0, lark_ticket_1.ticketElapsed)()}ms)`);
+  const deferredToActiveRun = dispatchResult?.deferredToActiveRun;
+  if (
+    deferredToActiveRun === 'steer' &&
+    !delivered &&
+    (0, abort_detect_1.isExplicitSteerWithBody)(dc.ctx.content ?? '')
+  ) {
+    await acknowledgeSteerWithReaction(dc, replyToMessageId);
+  }
+  const deferredSuffix = deferredToActiveRun ? `, deferredToActiveRun=${deferredToActiveRun}` : '';
+  dc.log(`feishu[${dc.account.accountId}]: system command dispatched (delivered=${delivered}${deferredSuffix})`);
+  log.info(
+    `system command dispatched (delivered=${delivered}${deferredSuffix}, elapsed=${(0, lark_ticket_1.ticketElapsed)()}ms)`,
+  );
 }
 function isLifecycleSessionCommand(text: any) {
   if (!text) return false;
