@@ -88,6 +88,43 @@ describe('formatFooterRuntimeSegments', () => {
     expect(errored.primaryEn).toEqual(['Error', 'Elapsed 1.0s']);
     expect(errored.detailZh).toEqual([]);
     expect(errored.detailEn).toEqual([]);
+
+    const bgPending = formatFooterRuntimeSegments({
+      footer: { status: true, elapsed: true },
+      elapsedMs: 131_000,
+      isBackgroundPending: true,
+    });
+
+    expect(bgPending.primaryZh).toEqual(['后台执行中', '耗时 2m 11s']);
+    expect(bgPending.primaryEn).toEqual(['Running in background', 'Elapsed 2m 11s']);
+  });
+
+  it('omits /0 cacheWrite suffix when cacheWrite is 0 (Gemini/OpenAI/Ark usage)', () => {
+    const geminiCache = formatFooterRuntimeSegments({
+      footer: { status: true, tokens: true, cache: true },
+      metrics: {
+        inputTokens: 149_000,
+        outputTokens: 31_100,
+        cacheRead: 1_600_000,
+        cacheWrite: 0,
+      },
+    });
+
+    expect(geminiCache.detailZh).toEqual(['↑ 149k ↓ 31.1k', '缓存读取 1.6m (91%)']);
+    expect(geminiCache.detailEn).toEqual(['↑ 149k ↓ 31.1k', 'Cache read 1.6m (91%)']);
+
+    const zeroCache = formatFooterRuntimeSegments({
+      footer: { status: true, tokens: true, cache: true },
+      metrics: {
+        inputTokens: 19_491,
+        outputTokens: 41,
+        cacheRead: 0,
+        cacheWrite: 0,
+      },
+    });
+
+    expect(zeroCache.detailZh).toEqual(['↑ 19.5k ↓ 41', '缓存读取 0 (0%)']);
+    expect(zeroCache.detailEn).toEqual(['↑ 19.5k ↓ 41', 'Cache read 0 (0%)']);
   });
 });
 

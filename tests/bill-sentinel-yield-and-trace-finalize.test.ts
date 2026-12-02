@@ -17,6 +17,8 @@ import {
 } from '../src/card/restart-card-recovery';
 import {
   _resetBackgroundTaskCardForTesting,
+  formatBackgroundPendingNotice,
+  getRunBackgroundContinuationInfo,
   hasRunBackgroundContinuation,
   maybeDeliverBackgroundYieldAcknowledgment,
   noteRunStarted,
@@ -24,6 +26,7 @@ import {
   observeBackgroundContinuationToolStart,
   recordSessionKeyIdentity,
 } from '../src/card/background-task-card';
+import { StreamingCardController } from '../src/card/streaming-card-controller';
 import {
   evaluateFeishuMessageSending,
   evaluateFeishuReplyPayloadSending,
@@ -372,5 +375,278 @@ describe('Mode A subagent_settle chain: message_sending hook + dispatch_action +
     expect(hint?.sessionKey).toBe('agent:bill-sentinel:feishu:bill-sentinel:direct:ou_b');
     expect(hint?.runId).toBeUndefined();
     expect(hint?.replyKind).toBeUndefined();
+  });
+});
+
+describe('Background continuation handoff: exempt from completionGuard false positives & show clear task names', () => {
+  afterEach(() => {
+    _resetBackgroundTaskCardForTesting(null);
+    vi.restoreAllMocks();
+  });
+
+  function makeLiveController(overrides: Record<string, unknown> = {}) {
+    const updatedCards: Array<Record<string, unknown>> = [];
+    const mockSdk = {
+      cardkit: {
+        v1: {
+          card: {
+            settings: vi.fn(async () => ({ code: 0, data: {} })),
+            update: vi.fn(async ({ data }: { data: { card: { data: string } } }) => {
+              updatedCards.push(JSON.parse(data.card.data));
+              return { code: 0, data: {} };
+            }),
+          },
+        },
+      },
+    };
+    vi.spyOn(LarkClient, 'fromCfg').mockReturnValue({ sdk: mockSdk } as never);
+
+    const ctrl: any = new StreamingCardController({
+      cfg: { channels: { feishu: { appId: 'cli_test', appSecret: 'sec' } } },
+      accountId: 'bill-sentinel',
+      chatId: 'oc_group_1',
+      agentId: 'bill-sentinel',
+      sessionKey: 'agent:bill-sentinel:feishu:group:oc_group_1:thread:om_root_1',
+      replyToMessageId: 'om_user_1',
+      replyInThread: true,
+      progressDisplay: 'live-and-collapsed',
+      nativeProgress: true,
+      bufferFinalUntilComplete: true,
+      toolUseDisplay: { mode: 'on', showToolUse: true, showToolResultDetails: false, showFullPaths: false },
+      resolvedFooter: {
+        status: true,
+        elapsed: true,
+        tokens: true,
+        cache: true,
+        context: false,
+        model: true,
+        sessionId: true,
+      },
+      sourceText: '新表几月有数据',
+      completionGuard: {
+        enabled: true,
+      },
+      ...overrides,
+    } as any);
+    ctrl.cardKit.cardKitCardId = 'card_live_1';
+    ctrl.cardKit.originalCardKitCardId = 'card_live_1';
+    ctrl.cardKit.cardMessageId = 'om_card_1';
+    ctrl.cardKit.cardKitSequence = 2;
+    ctrl.phase = 'streaming';
+    return { ctrl, updatedCards };
+  }
+
+  it('repro 443d8356: exempts background TQS exec + sessions_yield from completionGuard and renders clear task IDs + 后台执行中 footer', async () => {
+    const sk = 'agent:bill-sentinel:feishu:group:oc_group_1:thread:om_root_1';
+    const runId = 'run-tqs-yield-1';
+    const { ctrl, updatedCards } = makeLiveController({ sessionKey: sk });
+    ctrl.agentRunId = runId;
+
+    noteRunStarted({ sessionKey: sk, runId, sessionId: '443d8356-08bf-428f-b22f-b85bcaff767a' });
+    observeBackgroundContinuationToolResult(
+      {
+        toolName: 'exec',
+        toolCallId: 'call_tqs_1',
+        params: {
+          command: 'python3 /opt/tiger/bill-sentinel/skills/billing-hive-tqs-query/scripts/tqs_query.py wait --job-id 1458377080',
+          background: true,
+        },
+        result: {
+          details: { status: 'running', sessionId: 'amber-reef' },
+          content: [{ type: 'text', text: 'Command still running (session amber-reef). Waiting for TQS job_id=1458377080' }],
+        },
+        runId,
+      },
+      { sessionKey: sk, runId },
+    );
+    observeBackgroundContinuationToolResult(
+      {
+        toolName: 'exec',
+        toolCallId: 'call_tqs_2',
+        params: {
+          command: 'python3 /opt/tiger/bill-sentinel/skills/billing-hive-tqs-query/scripts/tqs_query.py wait --job-id 1458379309',
+          background: true,
+        },
+        result: {
+          details: { status: 'running', sessionId: 'calm-dune' },
+          content: [{ type: 'text', text: 'Command still running (session calm-dune). TQS job_id=1458379309' }],
+        },
+        runId,
+      },
+      { sessionKey: sk, runId },
+    );
+    observeBackgroundContinuationToolStart(
+      {
+        toolName: 'sessions_yield',
+        params: { message: '等待两项 TQS 查询返回后汇总 V2 新表月份分布' },
+        runId,
+      },
+      { sessionKey: sk, runId },
+    );
+
+    const progressCandidate = '正在查询 V2 新表 data_babi.dws_babi_cost_transparency_unified_di 的月份分布。';
+    const hookRes = await ctrl.beforeFinalize(
+      { runId, sessionKey: sk, lastAssistantMessage: progressCandidate },
+      { runId, sessionKey: sk, agentId: 'bill-sentinel', channelId: 'feishu' },
+    );
+    expect(hookRes).toEqual({ action: 'continue' });
+    expect(ctrl.completionGuardStatus).toBe('accepted');
+
+    await ctrl.onDeliver({ text: progressCandidate }, 'final');
+    ctrl.markFullyComplete();
+    await ctrl.onIdle();
+
+    expect(updatedCards).toHaveLength(1);
+    const cardJson = JSON.stringify(updatedCards[0]);
+    expect(cardJson).not.toContain('本次调查尚未完成');
+    expect(cardJson).not.toContain('调查未完成');
+    expect(cardJson).toContain('正在查询 V2 新表');
+    expect(cardJson).toContain('⏳ **后台任务执行中**');
+    expect(cardJson).toContain('TQS 查询（1458377080）、TQS 查询（1458379309）');
+    expect(cardJson).toContain('后台执行中');
+    expect(cardJson).not.toContain('/opt/tiger/bill-sentinel');
+  });
+
+  it('handles sessions_yield with empty final text without falling back to EMPTY_REPLY_FALLBACK_TEXT', async () => {
+    const sk = 'agent:bill-sentinel:feishu:group:oc_group_1:thread:om_root_2';
+    const runId = 'run-empty-yield';
+    const { ctrl, updatedCards } = makeLiveController({ sessionKey: sk });
+    ctrl.agentRunId = runId;
+
+    noteRunStarted({ sessionKey: sk, runId });
+    observeBackgroundContinuationToolStart(
+      {
+        toolName: 'dispatch_action',
+        params: {
+          id: 'sessions_spawn',
+          args: { label: '透明化口径核对', task: '核对模型 579 指标差异' },
+        },
+        runId,
+      },
+      { sessionKey: sk, runId },
+    );
+    observeBackgroundContinuationToolStart(
+      {
+        toolName: 'dispatch_action',
+        params: {
+          id: 'sessions_yield',
+          args: { acknowledgment: '已派发后台核对任务，完成后会自动同步。' },
+        },
+        runId,
+      },
+      { sessionKey: sk, runId },
+    );
+
+    const hookRes = await ctrl.beforeFinalize(
+      { runId, sessionKey: sk, lastAssistantMessage: '' },
+      { runId, sessionKey: sk, agentId: 'bill-sentinel', channelId: 'feishu' },
+    );
+    expect(hookRes).toEqual({ action: 'continue' });
+
+    // No onDeliver call at all (empty reply after sessions_yield).
+    ctrl.markFullyComplete();
+    await ctrl.onIdle();
+
+    expect(updatedCards).toHaveLength(1);
+    const cardJson = JSON.stringify(updatedCards[0]);
+    expect(cardJson).not.toContain('模型未返回可见文本');
+    expect(cardJson).not.toContain('本次调查尚未完成');
+    expect(cardJson).toContain('已派发后台核对任务，完成后会自动同步。');
+    expect(cardJson).toContain('子任务：透明化口径核对');
+    expect(cardJson).toContain('后台执行中');
+  });
+
+  it('keeps normal 已完成 card when run did NOT yield and delivered a substantive final answer despite lingering bg session', async () => {
+    const sk = 'agent:bill-sentinel:feishu:group:oc_group_1:thread:om_root_3';
+    const runId = 'run-completed-with-bg';
+    const { ctrl, updatedCards } = makeLiveController({ sessionKey: sk });
+    ctrl.agentRunId = runId;
+
+    noteRunStarted({ sessionKey: sk, runId });
+    observeBackgroundContinuationToolResult(
+      {
+        toolName: 'exec',
+        toolCallId: 'call_bg_1',
+        params: { command: 'python3 tqs_query.py wait --job-id 1458377080', background: true },
+        result: { details: { status: 'running', sessionId: 'slow-bg' } },
+        runId,
+      },
+      { sessionKey: sk, runId },
+    );
+
+    const finalAnswer = '结论：V2 新表目前仅 2026 年 10 月有数据，共 19 个草稿版本，正式口径所有月份均无数据（0 行）。';
+    const hookRes = await ctrl.beforeFinalize(
+      { runId, sessionKey: sk, lastAssistantMessage: finalAnswer },
+      { runId, sessionKey: sk, agentId: 'bill-sentinel', channelId: 'feishu' },
+    );
+    expect(hookRes).toEqual({ action: 'continue' });
+
+    await ctrl.onDeliver({ text: finalAnswer }, 'final');
+    ctrl.markFullyComplete();
+    await ctrl.onIdle();
+
+    expect(updatedCards).toHaveLength(1);
+    const cardJson = JSON.stringify(updatedCards[0]);
+    expect(cardJson).toContain('V2 新表目前仅 2026 年 10 月有数据');
+    expect(cardJson).not.toContain('后台任务执行中');
+    expect(cardJson).toContain('已完成');
+    expect(cardJson).not.toContain('后台执行中');
+  });
+
+  it('still rejects genuine promise-only answer when NO background task exists', async () => {
+    const sk = 'agent:bill-sentinel:feishu:group:oc_group_1:thread:om_root_4';
+    const runId = 'run-promise-only';
+    const { ctrl } = makeLiveController({ sessionKey: sk });
+    ctrl.agentRunId = runId;
+
+    const hookRes = await ctrl.beforeFinalize(
+      { runId, sessionKey: sk, lastAssistantMessage: '我马上帮你查一下新表数据。' },
+      { runId, sessionKey: sk, agentId: 'bill-sentinel', channelId: 'feishu' },
+    );
+    expect(hookRes.action).toBe('revise');
+  });
+
+  it('redacts secrets and local paths in task summaries and clears terminated process sessions', () => {
+    const sk = 'agent:bill-sentinel:feishu:group:oc_group_1:thread:om_root_5';
+    const runId = 'run-redact-1';
+    noteRunStarted({ sessionKey: sk, runId });
+
+    // Customer product IDs must NOT be misidentified as TQS job IDs; secrets & paths must not leak.
+    observeBackgroundContinuationToolResult(
+      {
+        toolName: 'exec',
+        toolCallId: 'call_secret_1',
+        params: {
+          command: 'TQS_TOKEN=supersecret123 python3 /opt/tiger/bill-sentinel/skills/billing-hive-tqs-query/scripts/tqs_query.py --sql "SELECT * FROM data_babi.dws_babi_cost_transparency_unified_di WHERE customer_product_id=242047883522"',
+          background: true,
+        },
+        result: {
+          details: { status: 'running', sessionId: 'sec-session-1' },
+          content: [{ type: 'text', text: 'Command still running (session sec-session-1)' }],
+        },
+        runId,
+      },
+      { sessionKey: sk, runId },
+    );
+
+    const info = getRunBackgroundContinuationInfo({ sessionKey: sk, runId });
+    expect(info.active).toBe(true);
+    expect(info.tasks).toEqual(['TQS 查询（data_babi.dws_babi_cost_transparency_unified_di）']);
+    const notice = formatBackgroundPendingNotice(info);
+    expect(notice).not.toContain('supersecret123');
+    expect(notice).not.toContain('/opt/tiger');
+    expect(notice).not.toContain('242047883522');
+
+    // Terminating the process clears pending session & task label.
+    observeBackgroundContinuationToolResult(
+      {
+        toolName: 'process',
+        params: { action: 'poll', sessionId: 'sec-session-1' },
+        result: { details: { status: 'completed' }, content: [{ type: 'text', text: 'Process exited with code 0' }] },
+        runId,
+      },
+      { sessionKey: sk, runId },
+    );
+    expect(getRunBackgroundContinuationInfo({ sessionKey: sk, runId }).active).toBe(false);
   });
 });

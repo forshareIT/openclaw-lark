@@ -163,7 +163,7 @@ function compactNumber(value) {
     return `${Math.round(value)}`;
 }
 function formatFooterRuntimeSegments(params) {
-    const { footer, metrics, elapsedMs, isError, isAborted, isIncomplete } = params;
+    const { footer, metrics, elapsedMs, isError, isAborted, isIncomplete, isBackgroundPending } = params;
     const primaryZh = [];
     const primaryEn = [];
     const detailZh = [];
@@ -183,6 +183,10 @@ function formatFooterRuntimeSegments(params) {
         else if (isAborted) {
             primaryZh.push('已停止');
             primaryEn.push('Stopped');
+        }
+        else if (isBackgroundPending) {
+            primaryZh.push('后台执行中');
+            primaryEn.push('Running in background');
         }
         else {
             primaryZh.push('已完成');
@@ -230,8 +234,14 @@ function formatFooterRuntimeSegments(params) {
             const hit = total > 0 ? Math.round((read / total) * 100) : 0;
             const left = compactNumber(read);
             const right = compactNumber(write);
-            detailZh.push(`缓存 ${left}/${right} (${hit}%)`);
-            detailEn.push(`Cache ${left}/${right} (${hit}%)`);
+            if (write > 0) {
+                detailZh.push(`缓存 ${left}/${right} (${hit}%)`);
+                detailEn.push(`Cache ${left}/${right} (${hit}%)`);
+            }
+            else {
+                detailZh.push(`缓存读取 ${left} (${hit}%)`);
+                detailEn.push(`Cache read ${left} (${hit}%)`);
+            }
         }
         else if (read != null) {
             detailZh.push(`缓存读取 ${compactNumber(read)}`);
@@ -294,6 +304,7 @@ function buildCardContent(state, data = {}) {
                 elapsedMs: data.elapsedMs,
                 isError: data.isError,
                 isIncomplete: data.isIncomplete,
+                isBackgroundPending: data.isBackgroundPending,
                 reasoningText: data.reasoningText,
                 reasoningElapsedMs: data.reasoningElapsedMs,
                 toolUseSteps: data.toolUseSteps,
@@ -364,7 +375,7 @@ function buildStreamingCard(partialText, params = {}) {
     };
 }
 function buildCompleteCard(params) {
-    const { text, progressText, elapsedMs, isError, isIncomplete, reasoningText, reasoningElapsedMs, toolUseSteps, toolUseTitleSuffix, toolUseElapsedMs, showToolUse = true, isAborted, footer, footerMetrics, feedback, disableCharts = false, } = params;
+    const { text, progressText, elapsedMs, isError, isIncomplete, isBackgroundPending, reasoningText, reasoningElapsedMs, toolUseSteps, toolUseTitleSuffix, toolUseElapsedMs, showToolUse = true, isAborted, footer, footerMetrics, feedback, disableCharts = false, } = params;
     const elements = [];
     if (showToolUse) {
         elements.push(buildToolUsePanel({
@@ -459,6 +470,7 @@ function buildCompleteCard(params) {
         elapsedMs,
         isError,
         isIncomplete,
+        isBackgroundPending,
         isAborted,
     });
     const footerZhLines = [];

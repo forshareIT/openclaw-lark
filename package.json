@@ -1,6 +1,6 @@
 {
   "name": "@bytedance-dev/custom-openclaw-lark",
-  "version": "2026.7.16-custom.21",
+  "version": "2026.7.16-custom.22",
   "description": "Custom OpenClaw Lark/Feishu channel plugin (OpenClaw >=2026.11 + Bill Sentinel feedback-v1)",
   "type": "module",
   "exports": {
@@ -114,7 +114,7 @@
       "patchId": "openclaw-lark-answer-feedback-v1-49a6833b40ad",
       "billSentinelBranch": "feature/devbox-managed-runtime",
       "billSentinelCommit": "375c479f73b1e7559bc0b8ff363ec2f9ddf9e183",
-      "revisions": "v1..v21 + feedback-v1"
+      "revisions": "v1..v22 + feedback-v1"
     }
   }
 }

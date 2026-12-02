@@ -70,7 +70,8 @@ describe("Pi multi-call footer context ratio merge", () => {
       elapsedMs: 651_000,
       metrics,
     });
-    expect(segments.detailZh).toContain("缓存 995k/0 (74%)");
+    expect(segments.detailZh).toContain("缓存读取 995k (74%)");
+    expect(segments.detailEn).toContain("Cache read 995k (74%)");
     expect(segments.detailZh).toContain("上下文 151k/1.0m (14%)");
   });
 

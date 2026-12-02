@@ -30,6 +30,7 @@ import { createCardEntity, updateCardKitCard } from './cardkit';
 import { sanitizeTextSegmentsForCard } from './card-error';
 import { buildMarkdownAndChartElements, stripVChartFencesForSummary } from './chart-elements';
 import { optimizeMarkdownStyle } from './markdown-style';
+import { redactInlineSecrets, truncateText } from './reasoning-utils';
 
 const log = larkLogger('card/background-task');
 
@@ -72,12 +73,27 @@ interface SessionIdentityEntry {
   updatedAt: number;
 }
 
+export interface RunBackgroundContinuationInfo {
+  active: boolean;
+  yielded: boolean;
+  spawnedSubagent: boolean;
+  bgExecRequested: boolean;
+  pendingBgCount: number;
+  tasks: string[];
+  yieldAcknowledgment?: string;
+  yieldMessage?: string;
+}
+
 interface RunContinuationState {
   runId?: string;
   yielded: boolean;
   spawnedSubagent: boolean;
   bgExecRequested: boolean;
   pendingBgSessions: Set<string>;
+  bgTaskLabels: Map<string, string>;
+  spawnedTaskLabels: string[];
+  yieldAcknowledgment?: string;
+  yieldMessage?: string;
   updatedAt: number;
 }
 
@@ -173,20 +189,26 @@ export function resolveSessionIdForKey(sessionKey: string | null | undefined): s
 // Per-run / per-session background continuation signal tracking
 // ---------------------------------------------------------------------------
 
+function createEmptyRunContinuationState(runId?: string, now = Date.now()): RunContinuationState {
+  return {
+    runId,
+    yielded: false,
+    spawnedSubagent: false,
+    bgExecRequested: false,
+    pendingBgSessions: new Set<string>(),
+    bgTaskLabels: new Map<string, string>(),
+    spawnedTaskLabels: [],
+    updatedAt: now,
+  };
+}
+
 function getOrCreateRunContinuationState(sessionKey: string, runId?: string | null): RunContinuationState {
   const now = Date.now();
   const existing = runContinuations.get(sessionKey);
   const cleanRunId = runId?.trim() || undefined;
   if (existing && now - existing.updatedAt <= RUN_CONTINUATION_TTL_MS) {
     if (cleanRunId && existing.runId && existing.runId !== cleanRunId) {
-      const fresh: RunContinuationState = {
-        runId: cleanRunId,
-        yielded: false,
-        spawnedSubagent: false,
-        bgExecRequested: false,
-        pendingBgSessions: new Set<string>(),
-        updatedAt: now,
-      };
+      const fresh = createEmptyRunContinuationState(cleanRunId, now);
       runContinuations.set(sessionKey, fresh);
       return fresh;
     }
@@ -196,14 +218,7 @@ function getOrCreateRunContinuationState(sessionKey: string, runId?: string | nu
     existing.updatedAt = now;
     return existing;
   }
-  const created: RunContinuationState = {
-    runId: cleanRunId,
-    yielded: false,
-    spawnedSubagent: false,
-    bgExecRequested: false,
-    pendingBgSessions: new Set<string>(),
-    updatedAt: now,
-  };
+  const created = createEmptyRunContinuationState(cleanRunId, now);
   runContinuations.set(sessionKey, created);
   return created;
 }
@@ -259,9 +274,20 @@ function extractResultDetails(result: unknown): Record<string, unknown> | undefi
 
 const STILL_RUNNING_EXEC_RE =
   /Command still running\s*\(session\s+([A-Za-z0-9._:-]+)|Background\s+(?:exec|process|session)\b[^\n]{0,80}\b(?:started|running)/i;
+const EXEC_SESSION_ID_RE = /\bsession(?:\s+id)?\s*[=:\s]\s*([A-Za-z0-9._:-]{2,64})\b/i;
 const PROCESS_TERMINAL_RE = /Process exited|killed|terminated|not found|no such session|completed|exited with code/i;
 const SILENT_ACK_RE = /^(?:NO_REPLY|HEARTBEAT_OK)$/i;
 const INTERNAL_YIELD_WARNING_RE = /^⚠️?\s*Turn yielded without a continuation source\b/i;
+const BACKGROUND_PENDING_NOTICE_RE =
+  /后台任务执行中|仍在后台(?:执行|处理|运行)|正在后台(?:执行|运行|查询|处理)|完成后(?:结果)?将自动同步|完成后会自动同步|自动同步到本会话/u;
+const TQS_JOB_ID_RE =
+  /(?:^|[\s{,"'(])(?:job[_-]?id|query[_-]?id|task[_-]?id|--job-id|--query-id|tqs\s+(?:job|query|status|result|wait)(?:\s+id)?)(?:["'\s:=#]+)(\d{7,12})\b/gi;
+const TQS_CLI_JOB_ID_RE =
+  /\btqs(?:_query\.py)?\s+(?:query\s+)?(?:status|result|wait|get|cancel)\s+(?:--[a-z-]+\s+\S+\s+)*(\d{7,12})\b/gi;
+const TQS_JSON_ID_RE = /"id"\s*:\s*"?(\d{7,12})"?\b/g;
+const BABI_TABLE_RE = /\b((?:data|dm|dwd|dws|ads|ods|dim)_babi\.[A-Za-z0-9_]+)\b/i;
+const GENERIC_BG_TASK_LABEL_RE = /^后台命令(?:任务|（[^）]+）)$/;
+const LOCAL_PATH_RE = /(?:\/(?:opt|data\d*|home|root|tmp|var|etc|Users|workspace)\/[^\s"'`,，。；;）)]+)/g;
 
 function normalizeActionToolId(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -269,6 +295,23 @@ function normalizeActionToolId(raw: unknown): string {
     .trim()
     .toLowerCase()
     .replace(/^openclaw:core:/, '');
+}
+
+function unwrapActionParams(
+  toolName: string | undefined,
+  params?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (!params || typeof params !== 'object') return undefined;
+  const lower = (toolName ?? '').trim().toLowerCase();
+  if (lower === 'dispatch_action' || lower === 'tool_dispatch') {
+    for (const key of ['args', 'arguments', 'input', 'params']) {
+      const inner = params[key];
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        return inner as Record<string, unknown>;
+      }
+    }
+  }
+  return params;
 }
 
 function resolveEffectiveToolName(
@@ -289,23 +332,38 @@ function resolveEffectiveToolName(
   return lower;
 }
 
-function extractYieldAcknowledgment(event: {
-  params?: Record<string, unknown>;
-  result?: unknown;
-}): string | undefined {
-  if (typeof event?.params?.acknowledgment === 'string' && event.params.acknowledgment.trim()) {
-    return event.params.acknowledgment.trim();
+function cleanUserFacingYieldString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || SILENT_ACK_RE.test(trimmed) || INTERNAL_YIELD_WARNING_RE.test(trimmed)) {
+    return undefined;
   }
-  const details = extractResultDetails(event?.result);
-  if (typeof details?.acknowledgment === 'string' && details.acknowledgment.trim()) {
-    return details.acknowledgment.trim();
+  return trimmed;
+}
+
+function extractYieldField(
+  event: {
+    toolName?: string;
+    params?: Record<string, unknown>;
+    result?: unknown;
+  },
+  keys: string[],
+): string | undefined {
+  const effectiveParams = unwrapActionParams(event?.toolName, event?.params);
+  for (const source of [effectiveParams, event?.params, extractResultDetails(event?.result)]) {
+    if (!source || typeof source !== 'object') continue;
+    for (const key of keys) {
+      const value = cleanUserFacingYieldString(source[key]);
+      if (value) return value;
+    }
   }
   const text = extractResultText(event?.result).trim();
   if (text.startsWith('{')) {
     try {
       const parsed = JSON.parse(text) as Record<string, unknown>;
-      if (typeof parsed?.acknowledgment === 'string' && parsed.acknowledgment.trim()) {
-        return parsed.acknowledgment.trim();
+      for (const key of keys) {
+        const value = cleanUserFacingYieldString(parsed?.[key]);
+        if (value) return value;
       }
     } catch {
       // ignore non-JSON tool result text
@@ -314,8 +372,194 @@ function extractYieldAcknowledgment(event: {
   return undefined;
 }
 
+function extractYieldAcknowledgment(event: {
+  toolName?: string;
+  params?: Record<string, unknown>;
+  result?: unknown;
+}): string | undefined {
+  return extractYieldField(event, ['acknowledgment']);
+}
+
+function extractYieldMessage(event: {
+  toolName?: string;
+  params?: Record<string, unknown>;
+  result?: unknown;
+}): string | undefined {
+  return extractYieldField(event, ['message', 'reason', 'summary']);
+}
+
+function sanitizeTaskSnippet(raw: unknown, maxLen = 48): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (!firstLine) return undefined;
+  let cleaned = redactInlineSecrets(firstLine);
+  cleaned = cleaned.replace(LOCAL_PATH_RE, (matched) => {
+    const base = path.posix.basename(matched);
+    return /\.(?:py|sh|mjs|js|ts|sql)$/i.test(base) ? base : '';
+  });
+  cleaned = cleaned
+    .replace(/https?:\/\/[^\s"'`<>）)]+/gi, '')
+    .replace(/[*`#>]+/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[：:，,；;、.\-–—\s]+|[：:，,；;、.\s]+$/g, '')
+    .trim();
+  if (!cleaned || SILENT_ACK_RE.test(cleaned) || INTERNAL_YIELD_WARNING_RE.test(cleaned)) {
+    return undefined;
+  }
+  return truncateText(cleaned, maxLen);
+}
+
+function extractRegexIds(text: string, regex: RegExp, limit = 2): string[] {
+  const seen = new Set<string>();
+  regex.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const id = match[1]?.trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      if (seen.size >= limit) break;
+    }
+  }
+  return [...seen];
+}
+
+function extractTqsJobIds(command: string, resultText: string): string[] {
+  const found: string[] = [];
+  const pushAll = (ids: string[]) => {
+    for (const id of ids) {
+      if (!found.includes(id)) {
+        found.push(id);
+        if (found.length >= 2) return;
+      }
+    }
+  };
+  pushAll(extractRegexIds(resultText, TQS_JOB_ID_RE, 2));
+  if (found.length < 2) pushAll(extractRegexIds(command, TQS_JOB_ID_RE, 2));
+  if (found.length < 2) pushAll(extractRegexIds(command, TQS_CLI_JOB_ID_RE, 2));
+  if (found.length === 0) pushAll(extractRegexIds(resultText, TQS_JSON_ID_RE, 2));
+  return found;
+}
+
+function describeBackgroundExecTask(
+  params?: Record<string, unknown>,
+  resultText = '',
+  bgSessionId?: string,
+): string {
+  const command =
+    typeof params?.command === 'string'
+      ? params.command
+      : typeof params?.cmd === 'string'
+        ? params.cmd
+        : '';
+  const combined = `${command}\n${resultText}`;
+
+  if (/\btqs\b|tqs[_-]|billing-hive-tqs/i.test(combined)) {
+    const jobIds = extractTqsJobIds(command, resultText);
+    if (jobIds.length > 0) {
+      return `TQS 查询（${jobIds.join('、')}）`;
+    }
+    const tableMatch = BABI_TABLE_RE.exec(combined);
+    if (tableMatch?.[1]) {
+      return `TQS 查询（${tableMatch[1]}）`;
+    }
+    return 'TQS 异步查询';
+  }
+
+  if (/transparency[_-]?verify|cost[_-]?transparency|billing-cost-transparency|\blmdi\b/i.test(combined)) {
+    const modelMatch = /(?:--model[_-]?id|model[_-]?id)["'\s:=]+([0-9A-Za-z._-]{1,32})/i.exec(combined);
+    const versionMatch = /(?:--version|version_id|model[_-]?version)["'\s:=]+([0-9A-Za-z._-]{1,24})/i.exec(combined);
+    if (modelMatch?.[1] && versionMatch?.[1]) {
+      return `透明化验证（模型 ${modelMatch[1]}/${versionMatch[1]}）`;
+    }
+    if (modelMatch?.[1]) {
+      return `透明化验证（模型 ${modelMatch[1]}）`;
+    }
+    return '透明化验证任务';
+  }
+
+  if (/charge[_-]?item.*export|budget.*export|billing-budget/i.test(combined)) {
+    return '预算计费项导出任务';
+  }
+
+  if (/clickhouse|bytehouse|\bch[_-]?query\b/i.test(combined)) {
+    const tableMatch = BABI_TABLE_RE.exec(combined);
+    return tableMatch?.[1] ? `ClickHouse 查询（${tableMatch[1]}）` : 'ClickHouse 查询';
+  }
+
+  if (/\bdorado\b|\bleapcli\b|\bmegatron\b|spark[_-]?history|spark[_-]?submit/i.test(combined)) {
+    const taskMatch = /(?:task[_-]?id|instance[_-]?id|app[_-]?id)["'\s:=]+([0-9A-Za-z._-]{4,32})/i.exec(combined);
+    return taskMatch?.[1] ? `Dorado/Spark 任务（${taskMatch[1]}）` : 'Dorado/Spark 排查任务';
+  }
+
+  if (/\brds[_-]?query\b|billing-rds|\bmysql\b/i.test(combined)) {
+    return 'RDS 数据查询';
+  }
+
+  if (/lark[_-]deliver|lark-cli|\barchify\b|diagram-design/i.test(combined)) {
+    return '飞书交付物/图表任务';
+  }
+
+  const bytedcliMatch = /\bbytedcli\s+(?:--[a-z-]+\s+)*([a-z][a-z0-9_-]{1,24})\b/i.exec(command);
+  if (bytedcliMatch?.[1]) {
+    return `bytedcli ${bytedcliMatch[1]} 后台任务`;
+  }
+
+  const babiCliMatch = /\bbabi(?:-cli)?\s+([a-z][a-z0-9_-]{1,24})\b/i.exec(command);
+  if (babiCliMatch?.[1]) {
+    return `babi-cli ${babiCliMatch[1]} 后台任务`;
+  }
+
+  const scriptMatch = /(?:python3?|node|bash|sh)\s+(?:[^\s;|&]*\/)?([A-Za-z0-9._-]+\.(?:py|mjs|js|sh))\b/.exec(command);
+  if (scriptMatch?.[1]) {
+    return `后台脚本（${scriptMatch[1]}）`;
+  }
+
+  const cleanSession = bgSessionId?.trim();
+  if (cleanSession && /^[A-Za-z0-9._:-]{2,32}$/.test(cleanSession) && !/^(?:bg-exec|call_|tool_|__)/i.test(cleanSession)) {
+    return `后台命令（${cleanSession}）`;
+  }
+  return '后台命令任务';
+}
+
+function describeSpawnedSubagentTask(params?: Record<string, unknown>, result?: unknown): string {
+  const details = extractResultDetails(result);
+  const candidates = [
+    params?.label,
+    params?.taskName,
+    params?.name,
+    params?.role,
+    details?.label,
+    details?.taskName,
+    params?.task,
+    params?.prompt,
+  ];
+  for (const candidate of candidates) {
+    const cleaned = sanitizeTaskSnippet(candidate, 40);
+    if (cleaned) {
+      return cleaned.startsWith('子任务') ? cleaned : `子任务：${cleaned}`;
+    }
+  }
+  return '后台子任务';
+}
+
+function describeYieldMessageFallback(yieldMessage?: string): string | undefined {
+  if (!yieldMessage) return undefined;
+  if (/\btqs\b|tqs[_-]|billing-hive-tqs/i.test(yieldMessage)) {
+    return describeBackgroundExecTask(undefined, yieldMessage);
+  }
+  return sanitizeTaskSnippet(yieldMessage, 56);
+}
+
+function addUniqueTask(target: string[], label: string | undefined, maxCount = 4): void {
+  if (!label || target.includes(label) || target.length >= maxCount) return;
+  target.push(label);
+}
+
 export function observeBackgroundContinuationToolStart(
-  event: { toolName?: string; params?: Record<string, unknown>; runId?: string },
+  event: { toolName?: string; toolCallId?: string; params?: Record<string, unknown>; runId?: string },
   ctx?: { sessionKey?: string; runId?: string; sessionId?: string },
 ): void {
   const sk = normalizeKey(ctx?.sessionKey);
@@ -323,14 +567,22 @@ export function observeBackgroundContinuationToolStart(
   if (ctx?.sessionId) recordSessionKeyIdentity(sk, ctx.sessionId);
   const toolName = resolveEffectiveToolName(event?.toolName, event?.params);
   if (!toolName) return;
+  const effectiveParams = unwrapActionParams(event?.toolName, event?.params);
   const state = getOrCreateRunContinuationState(sk, event?.runId ?? ctx?.runId);
 
   if (toolName === 'sessions_yield') {
     state.yielded = true;
+    const ack = extractYieldAcknowledgment(event);
+    if (ack) state.yieldAcknowledgment = ack;
+    const msg = extractYieldMessage(event);
+    if (msg) state.yieldMessage = msg;
   } else if (toolName === 'sessions_spawn') {
     state.spawnedSubagent = true;
-  } else if ((toolName === 'exec' || toolName === 'bash') && event?.params?.background === true) {
+    addUniqueTask(state.spawnedTaskLabels, describeSpawnedSubagentTask(effectiveParams));
+  } else if ((toolName === 'exec' || toolName === 'bash') && effectiveParams?.background === true) {
     state.bgExecRequested = true;
+    const pendingKey = (typeof event.toolCallId === 'string' && event.toolCallId.trim()) || '__bg_exec_pending__';
+    state.bgTaskLabels.set(pendingKey, describeBackgroundExecTask(effectiveParams));
   }
 }
 
@@ -350,39 +602,57 @@ export function observeBackgroundContinuationToolResult(
   if (ctx?.sessionId) recordSessionKeyIdentity(sk, ctx.sessionId);
   const toolName = resolveEffectiveToolName(event?.toolName, event?.params, event?.result);
   if (!toolName) return;
+  const effectiveParams = unwrapActionParams(event?.toolName, event?.params);
   const state = getOrCreateRunContinuationState(sk, event?.runId ?? ctx?.runId);
 
   if (toolName === 'sessions_yield' && !event.error) {
     state.yielded = true;
+    const ack = extractYieldAcknowledgment(event);
+    if (ack) state.yieldAcknowledgment = ack;
+    const msg = extractYieldMessage(event);
+    if (msg) state.yieldMessage = msg;
     return;
   }
   if (toolName === 'sessions_spawn' && !event.error) {
     state.spawnedSubagent = true;
+    addUniqueTask(state.spawnedTaskLabels, describeSpawnedSubagentTask(effectiveParams, event.result));
     return;
   }
 
   if (toolName === 'exec' || toolName === 'bash') {
     state.bgExecRequested = false;
+    const pendingKey = (typeof event.toolCallId === 'string' && event.toolCallId.trim()) || '__bg_exec_pending__';
+    state.bgTaskLabels.delete(pendingKey);
+    state.bgTaskLabels.delete('__bg_exec_pending__');
     if (event.error) return;
     const details = extractResultDetails(event.result);
     const status = typeof details?.status === 'string' ? details.status.trim().toLowerCase() : '';
     const resultText = extractResultText(event.result);
     const runningMatch = STILL_RUNNING_EXEC_RE.exec(resultText);
-    if (status === 'running' || runningMatch) {
+    const backgroundStarted =
+      effectiveParams?.background === true &&
+      status !== 'completed' &&
+      status !== 'exited' &&
+      status !== 'failed' &&
+      status !== 'error' &&
+      details?.exitCode == null;
+    if (status === 'running' || status === 'backgrounded' || status === 'started' || runningMatch || backgroundStarted) {
       const bgSessionId =
         (typeof details?.sessionId === 'string' && details.sessionId.trim()) ||
         (runningMatch?.[1] && runningMatch[1].trim()) ||
+        (EXEC_SESSION_ID_RE.exec(resultText)?.[1]?.trim()) ||
         (typeof event.toolCallId === 'string' && event.toolCallId.trim()) ||
         'bg-exec';
       state.pendingBgSessions.add(bgSessionId);
+      state.bgTaskLabels.set(bgSessionId, describeBackgroundExecTask(effectiveParams, resultText, bgSessionId));
     }
     return;
   }
 
   if (toolName === 'process') {
-    const targetSessionId = typeof event?.params?.sessionId === 'string' ? event.params.sessionId.trim() : '';
+    const targetSessionId = typeof effectiveParams?.sessionId === 'string' ? effectiveParams.sessionId.trim() : '';
     if (!targetSessionId) return;
-    const action = typeof event?.params?.action === 'string' ? event.params.action.trim().toLowerCase() : '';
+    const action = typeof effectiveParams?.action === 'string' ? effectiveParams.action.trim().toLowerCase() : '';
     const details = extractResultDetails(event.result);
     const status = typeof details?.status === 'string' ? details.status.trim().toLowerCase() : '';
     const resultText = extractResultText(event.result);
@@ -393,6 +663,7 @@ export function observeBackgroundContinuationToolResult(
       PROCESS_TERMINAL_RE.test(resultText)
     ) {
       state.pendingBgSessions.delete(targetSessionId);
+      state.bgTaskLabels.delete(targetSessionId);
     }
   }
 }
@@ -407,23 +678,92 @@ export function markRunBackgroundContinuation(params: {
   state.yielded = true;
 }
 
+export function getRunBackgroundContinuationInfo(params: {
+  sessionKey?: string | null;
+  runId?: string | null;
+}): RunBackgroundContinuationInfo {
+  const empty: RunBackgroundContinuationInfo = {
+    active: false,
+    yielded: false,
+    spawnedSubagent: false,
+    bgExecRequested: false,
+    pendingBgCount: 0,
+    tasks: [],
+  };
+  const sk = normalizeKey(params.sessionKey);
+  if (!sk) return empty;
+  const state = runContinuations.get(sk);
+  if (!state) return empty;
+  if (Date.now() - state.updatedAt > RUN_CONTINUATION_TTL_MS) {
+    runContinuations.delete(sk);
+    return empty;
+  }
+  const cleanRunId = params.runId?.trim() || undefined;
+  if (cleanRunId && state.runId && state.runId !== cleanRunId) {
+    return empty;
+  }
+  const active = state.yielded || state.spawnedSubagent || state.bgExecRequested || state.pendingBgSessions.size > 0;
+  if (!active) return empty;
+
+  const tasks: string[] = [];
+  for (const label of state.bgTaskLabels.values()) {
+    addUniqueTask(tasks, label);
+  }
+  for (const label of state.spawnedTaskLabels) {
+    addUniqueTask(tasks, label);
+  }
+  const onlyGeneric = tasks.length === 0 || tasks.every((label) => GENERIC_BG_TASK_LABEL_RE.test(label));
+  if (onlyGeneric && state.yieldMessage) {
+    const yieldFallback = describeYieldMessageFallback(state.yieldMessage);
+    if (yieldFallback && !GENERIC_BG_TASK_LABEL_RE.test(yieldFallback)) {
+      tasks.splice(0, tasks.length, yieldFallback);
+    }
+  }
+
+  return {
+    active: true,
+    yielded: state.yielded,
+    spawnedSubagent: state.spawnedSubagent,
+    bgExecRequested: state.bgExecRequested,
+    pendingBgCount: state.pendingBgSessions.size,
+    tasks,
+    yieldAcknowledgment: state.yieldAcknowledgment,
+    yieldMessage: state.yieldMessage,
+  };
+}
+
 export function hasRunBackgroundContinuation(params: {
   sessionKey?: string | null;
   runId?: string | null;
 }): boolean {
-  const sk = normalizeKey(params.sessionKey);
-  if (!sk) return false;
-  const state = runContinuations.get(sk);
-  if (!state) return false;
-  if (Date.now() - state.updatedAt > RUN_CONTINUATION_TTL_MS) {
-    runContinuations.delete(sk);
-    return false;
+  return getRunBackgroundContinuationInfo(params).active;
+}
+
+export function hasBackgroundPendingNotice(text: string): boolean {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  return BACKGROUND_PENDING_NOTICE_RE.test(text);
+}
+
+export function formatBackgroundTasksSummary(tasks: string[]): string {
+  const unique: string[] = [];
+  for (const item of tasks) {
+    const trimmed = typeof item === 'string' ? item.trim() : '';
+    if (trimmed && !unique.includes(trimmed)) unique.push(trimmed);
   }
-  const cleanRunId = params.runId?.trim() || undefined;
-  if (cleanRunId && state.runId && state.runId !== cleanRunId) {
-    return false;
+  if (unique.length === 0) return '';
+  if (unique.length <= 3) return unique.join('、');
+  return `${unique.slice(0, 3).join('、')} 等 ${unique.length} 项任务`;
+}
+
+export function formatBackgroundPendingNotice(info?: RunBackgroundContinuationInfo | null): string {
+  const taskSummary = info?.tasks?.length ? formatBackgroundTasksSummary(info.tasks) : '';
+  if (taskSummary) {
+    return `⏳ **后台任务执行中**：当前正在后台执行 **${taskSummary}**，完成后结果会自动同步到本会话，无需重复提问。`;
   }
-  return state.yielded || state.spawnedSubagent || state.bgExecRequested || state.pendingBgSessions.size > 0;
+  if ((info?.pendingBgCount ?? 0) > 1) {
+    return `⏳ **后台任务执行中**：当前有 ${info!.pendingBgCount} 个后台任务正在执行，完成后结果会自动同步到本会话，无需重复提问。`;
+  }
+  return '⏳ **后台任务执行中**：相关查询或子任务仍在后台处理，完成后结果会自动同步到本会话，无需重复提问。';
 }
 
 // ---------------------------------------------------------------------------

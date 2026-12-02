@@ -23,6 +23,7 @@ import * as tool_use_trace_store_1 from './tool-use-trace-store.js';
 import * as reply_dispatcher_types_1 from './reply-dispatcher-types.js';
 import * as unavailable_guard_1 from './unavailable-guard.js';
 import * as feedback_store_1 from '../feedback/store.js';
+import * as completion_content_1 from './completion-content.js';
 import * as completion_guard_1 from './completion-guard.js';
 import * as auth_challenge_delivery_1 from './auth-challenge-delivery.js';
 /**
@@ -650,6 +651,7 @@ class StreamingCardController {
     feedbackFinalQueued = false;
     completionGuard;
     completionGuardStatus = 'accepted';
+    backgroundPendingInfo = null;
     pendingFinalChunks = [];
     pendingBlockMediaChunks = [];
     pendingBufferedMediaUrls = [];
@@ -801,6 +803,7 @@ class StreamingCardController {
         (0, tool_use_trace_store_1.beginToolUseTraceAttempt)(this.toolTraceKey, runId, this.nativeAttemptEpoch);
         this.completionGuard.beginAttempt({ runId });
         this.completionGuardStatus = 'accepted';
+        this.backgroundPendingInfo = null;
     }
     prepareForReplacementRun(_oldRunId, newRunId, _event) {
         this.previousAttemptModel = this.currentObservedModel();
@@ -1689,9 +1692,77 @@ class StreamingCardController {
             completedTools: state.completedTools, failedTools: state.failedTools,
         });
     }
+    getBackgroundContinuationInfo(sessionKeyOverride, runIdOverride) {
+        const candidateKeys = [];
+        const addKey = (raw) => {
+            if (typeof raw !== 'string')
+                return;
+            const trimmed = raw.trim();
+            if (trimmed && !candidateKeys.includes(trimmed))
+                candidateKeys.push(trimmed);
+        };
+        addKey(sessionKeyOverride);
+        addKey(this.deps.sessionKey);
+        for (const alias of this.sessionAliases) {
+            addKey(alias);
+        }
+        const effectiveRunId = normalizeCorrelationId(runIdOverride) || this.agentRunId || undefined;
+        for (const key of candidateKeys) {
+            const info = (0, background_task_card_1.getRunBackgroundContinuationInfo)({
+                sessionKey: key,
+                runId: effectiveRunId,
+            });
+            if (info.active)
+                return info;
+        }
+        return this.backgroundPendingInfo?.active ? this.backgroundPendingInfo : undefined;
+    }
+    shouldTreatAsBackgroundHandoff(candidateText, bgInfo) {
+        if (!bgInfo?.active)
+            return false;
+        if (bgInfo.yielded)
+            return true;
+        const trimmed = typeof candidateText === 'string' ? candidateText.trim() : '';
+        if (!trimmed || trimmed === reply_runtime_1.SILENT_REPLY_TOKEN)
+            return true;
+        if ((0, background_task_card_1.hasBackgroundPendingNotice)(trimmed))
+            return true;
+        const assessment = (0, completion_content_1.isIncompleteCompletion)(trimmed, { stage: 'delivery', toolObserved: true });
+        return assessment.incomplete;
+    }
+    formatBackgroundContinuationReply(candidateText, bgInfo) {
+        const trimmedCandidate = typeof candidateText === 'string' ? candidateText.trim() : '';
+        const cleanedCandidate = trimmedCandidate === reply_runtime_1.SILENT_REPLY_TOKEN ? '' : trimmedCandidate;
+        const ack = typeof bgInfo?.yieldAcknowledgment === 'string' ? bgInfo.yieldAcknowledgment.trim() : '';
+        const base = cleanedCandidate || ack;
+        const notice = (0, background_task_card_1.formatBackgroundPendingNotice)(bgInfo);
+        if (!base)
+            return notice;
+        if ((0, background_task_card_1.hasBackgroundPendingNotice)(base)) {
+            const tasks = Array.isArray(bgInfo?.tasks) ? bgInfo.tasks : [];
+            const missingTasks = tasks.filter((task) => task && !base.includes(task));
+            if (missingTasks.length > 0 && tasks.length > 0 && !base.includes('当前后台任务')) {
+                const taskSummary = (0, background_task_card_1.formatBackgroundTasksSummary)(tasks);
+                if (taskSummary)
+                    return `${base}\n\n⏳ **当前后台任务**：${taskSummary}`;
+            }
+            return base;
+        }
+        return `${base}\n\n${notice}`;
+    }
     async beforeFinalize(event, ctx) {
         try {
             const invitation = auth_delivery.authorizationReply(this.authorizationChallenges);
+            if (!invitation) {
+                const bgInfo = this.getBackgroundContinuationInfo(ctx?.sessionKey ?? event?.sessionKey, event?.runId ?? ctx?.runId);
+                if (bgInfo && this.shouldTreatAsBackgroundHandoff(event?.lastAssistantMessage ?? '', bgInfo)) {
+                    this.backgroundPendingInfo = bgInfo;
+                    const result = { status: 'accepted', reason: 'background-continuation', hookResult: { action: 'continue' } };
+                    this.logCompletionDecision('stop', result);
+                    this.setCompletionGuardState(result);
+                    return result.hookResult;
+                }
+            }
             const result = this.completionGuard.evaluate(invitation ? { ...event, lastAssistantMessage: invitation } : event, ctx);
             this.logCompletionDecision('stop', result);
             this.setCompletionGuardState(result);
@@ -1702,11 +1773,23 @@ class StreamingCardController {
             return { action: 'continue' };
         }
     }
-    validateFinalDelivery(text) {
+    validateFinalDelivery(text, options = {}) {
+        const allowBackgroundHandoff = options?.allowBackgroundHandoff !== false;
         // A generated authorization invitation is the actionable result of this
         // turn. Do not depend on the model copying the URL, or expose all tools.
-        text = auth_delivery.authorizationReply(this.authorizationChallenges) || text;
-        if (text.trim() === reply_runtime_1.SILENT_REPLY_TOKEN) {
+        const invitation = auth_delivery.authorizationReply(this.authorizationChallenges);
+        if (invitation) {
+            text = invitation;
+        }
+        const trimmed = typeof text === 'string' ? text.trim() : '';
+        const bgInfo = !invitation && allowBackgroundHandoff ? this.getBackgroundContinuationInfo() : undefined;
+        if (bgInfo && this.shouldTreatAsBackgroundHandoff(text, bgInfo)) {
+            this.backgroundPendingInfo = bgInfo;
+            this.completionGuardStatus = 'accepted';
+            this.logCompletionDecision('delivery', { status: 'accepted', reason: 'background-continuation' });
+            return this.formatBackgroundContinuationReply(text, bgInfo);
+        }
+        if (trimmed === reply_runtime_1.SILENT_REPLY_TOKEN) {
             if (this.completionGuardStatus === 'revising')
                 this.completionGuardStatus = 'incomplete';
             return '';
@@ -1783,16 +1866,20 @@ class StreamingCardController {
         this.pendingBlockMediaChunks = [];
         return text;
     }
-    prepareFinalReply() {
+    prepareFinalReply(options = {}) {
         if (this.deps.bufferFinalUntilComplete !== true)
             return;
+        const allowBackgroundHandoff = options?.allowBackgroundHandoff !== false;
         const finalCandidate = this.pendingFinalChunks.join('\n\n').trim();
         const blockMediaCandidate = this.pendingBlockMediaChunks.join('\n\n').trim();
         const candidate = finalCandidate || blockMediaCandidate;
         this.pendingFinalChunks = [];
         this.pendingBlockMediaChunks = [];
         this.pendingPreToolProgressText = '';
-        const text = candidate || this.authorizationChallenges.size ? this.validateFinalDelivery(candidate) : this.mediaDeliverySummary;
+        const bgInfo = allowBackgroundHandoff ? this.getBackgroundContinuationInfo() : undefined;
+        const text = candidate || this.authorizationChallenges.size || bgInfo?.active
+            ? this.validateFinalDelivery(candidate, { allowBackgroundHandoff })
+            : this.mediaDeliverySummary;
         this.text.completedText = text;
         this.text.accumulatedText = text;
     }
@@ -2298,7 +2385,7 @@ class StreamingCardController {
     async onError(err, info) {
         if (this.isTerminalPhase && this.phase !== 'creation_failed')
             return;
-        this.prepareFinalReply();
+        this.prepareFinalReply({ allowBackgroundHandoff: false });
         if (this.guard.terminate('onError', err))
             return;
         log.error(`${info.kind} reply failed`, { error: String(err) });
@@ -2374,6 +2461,14 @@ class StreamingCardController {
         this.captureToolUseElapsed();
         this.finalizePendingToolUse('onIdle');
         this.prepareFinalReply();
+        if (!this.text.completedText.trim() && this.deps.bufferFinalUntilComplete !== true) {
+            const bgInfo = this.getBackgroundContinuationInfo();
+            if (bgInfo && this.shouldTreatAsBackgroundHandoff(this.text.accumulatedText, bgInfo)) {
+                this.backgroundPendingInfo = bgInfo;
+                this.completionGuardStatus = 'accepted';
+                this.text.completedText = this.formatBackgroundContinuationReply(this.text.accumulatedText, bgInfo);
+            }
+        }
         if (this.completionGuardStatus === 'revising')
             this.completionGuardStatus = 'incomplete';
         this.finalizeCard('onIdle', 'normal');
@@ -2403,6 +2498,7 @@ class StreamingCardController {
                 }
                 const isNoReplyLeak = !this.text.completedText && reply_runtime_1.SILENT_REPLY_TOKEN.startsWith(this.text.accumulatedText.trim());
                 const incomplete = this.completionGuardStatus === 'incomplete';
+                const isBackgroundPending = Boolean(this.backgroundPendingInfo) && !incomplete;
                 const visibleReplyText = incomplete ? INCOMPLETE_REPLY_TEXT
                     : this.text.completedText || (this.deps.bufferFinalUntilComplete === true || isNoReplyLeak ? '' : this.text.accumulatedText);
                 const hasVisibleReply = Boolean(visibleReplyText.trim());
@@ -2423,7 +2519,7 @@ class StreamingCardController {
                     idleEffectiveCardId ? this.cardKit.cardKitSequence + 1 : 0,
                     incomplete ? 'failed' : hasVisibleReply ? 'completed' : 'no_reply',
                 );
-                const feedbackReady = hasVisibleReply && !incomplete && feedbackPersisted;
+                const feedbackReady = hasVisibleReply && !incomplete && !isBackgroundPending && feedbackPersisted;
                 const completeCardData = {
                     text: terminalContent.text,
                     progressText: this.terminalProgressText,
@@ -2436,6 +2532,7 @@ class StreamingCardController {
                     elapsedMs: this.elapsed(),
                     isError: !hasVisibleReply,
                     isIncomplete: incomplete,
+                    isBackgroundPending,
                     footer: this.deps.resolvedFooter,
                     footerMetrics,
                     feedback: this.deps.feedback && feedbackReady
