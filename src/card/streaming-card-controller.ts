@@ -1500,12 +1500,23 @@ class StreamingCardController {
             : undefined;
     }
     finalizePendingToolUse(source) {
-        const finalized = (0, tool_use_trace_store_1.finalizeToolUseTraceRun)(this.toolTraceKey);
-        if (finalized > 0) {
-            log.warn('finalized tool calls without a correlated terminal event', {
+        try {
+            const finalized = (0, tool_use_trace_store_1.finalizeToolUseTraceRun)(this.toolTraceKey, {
+                markYieldAsSuccess: source === 'onIdle',
+            });
+            if (finalized > 0) {
+                log.warn('finalized tool calls without a correlated terminal event', {
+                    sessionKey: this.deps.sessionKey,
+                    source,
+                    count: finalized,
+                });
+            }
+        }
+        catch (err) {
+            log.warn('finalizePendingToolUse failed', {
                 sessionKey: this.deps.sessionKey,
                 source,
-                count: finalized,
+                error: String(err),
             });
         }
     }

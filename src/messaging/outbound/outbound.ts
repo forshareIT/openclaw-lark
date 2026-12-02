@@ -550,12 +550,122 @@ export function evaluateFeishuReplyPayloadSending(
   // 4. Record route hint for downstream outbound sendText/sendPayload
   if (sessionScope && (normalizedTarget || sessionScope.targetId)) {
     recordOutboundSessionRouteHint({
-      accountId: ctx?.accountId,
+      accountId: ctx?.accountId ?? sessionScope.accountId,
       targetId: normalizedTarget ?? sessionScope.targetId,
       sessionKey,
       threadId: sessionScope.threadId,
       runId,
       replyKind: event?.kind,
+      sessionId: resolveSessionIdForKey(sessionKey),
+    });
+  }
+
+  return undefined;
+}
+
+export interface MessageSendingDecision {
+  cancel?: boolean;
+  cancelReason?: string;
+}
+
+/**
+ * Unified `message_sending` policy gate + route-hint bridge for Feishu.
+ *
+ * OpenClaw 2026.11 `deliverOutboundPayloads` (used by `subagent_settle`,
+ * background `exec` completion, and standalone agent announcements) invokes
+ * `message_sending` even when `reply_payload_sending` is not attached.
+ * Recording the route hint here ensures Mode A background task cards and
+ * restart recovery cards still resolve the originating `sessionKey`,
+ * `accountId`, `threadId`, and `sessionId`.
+ */
+export function evaluateFeishuMessageSending(
+  event: {
+    to?: string;
+    content?: string;
+    replyToId?: string;
+    threadId?: string;
+    metadata?: {
+      channel?: string;
+      accountId?: string;
+      mediaUrls?: unknown[];
+    };
+  },
+  ctx?: {
+    channelId?: string;
+    accountId?: string;
+    conversationId?: string;
+    sessionKey?: string;
+    runId?: string;
+  },
+): MessageSendingDecision | undefined {
+  const channel = (ctx?.channelId ?? event?.metadata?.channel ?? '').trim().toLowerCase();
+  if (channel !== 'feishu') return undefined;
+
+  const sessionKey = ctx?.sessionKey;
+  const runId = ctx?.runId;
+  const sessionScope = parseFeishuSessionScope(sessionKey);
+  const rawTarget = event?.to?.trim() || ctx?.conversationId?.trim();
+  const normalizedTarget = rawTarget ? stripFeishuTargetPrefix(rawTarget) : null;
+
+  // 1. Cross-scope / Group->DM diffusion guard
+  if (sessionScope && normalizedTarget) {
+    if (sessionScope.kind === 'group') {
+      if (normalizedTarget.startsWith('ou_') || normalizedTarget !== sessionScope.targetId) {
+        log.warn(
+          `message_sending: blocked cross-scope diffusion from group session ${sessionScope.targetId} (thread=${sessionScope.threadId ?? '-'}) to target ${normalizedTarget}`,
+        );
+        return { cancel: true, cancelReason: 'feishu_cross_scope_diffusion_blocked' };
+      }
+    } else if (sessionScope.kind === 'direct') {
+      if (normalizedTarget.startsWith('oc_')) {
+        log.warn(
+          `message_sending: blocked cross-scope diffusion from direct session ${sessionScope.targetId} to group ${normalizedTarget}`,
+        );
+        return { cancel: true, cancelReason: 'feishu_cross_scope_diffusion_blocked' };
+      }
+    }
+  }
+
+  // 2. Noise suppression when no active streaming card owns the run
+  const hasMedia = Array.isArray(event?.metadata?.mediaUrls) && event.metadata.mediaUrls.length > 0;
+  if (!hasMedia && typeof event?.content === 'string') {
+    if (isSilentOutboundText(event.content)) {
+      log.info(`message_sending: suppressed silent NO_REPLY token (session=${sessionKey ?? '-'})`);
+      return { cancel: true, cancelReason: 'feishu_silent_reply_token_suppressed' };
+    }
+    if (isInternalYieldDiagnosticWarning(event.content)) {
+      markRunBackgroundContinuation({ runId, sessionKey });
+      log.info(`message_sending: suppressed internal yield diagnostic warning (session=${sessionKey ?? '-'})`);
+      return { cancel: true, cancelReason: 'feishu_internal_yield_diagnostic_suppressed' };
+    }
+    const activeController = resolveActiveController({
+      runId,
+      sessionKey,
+      channelId: 'feishu',
+    });
+    if (!activeController) {
+      if (isBareOpenClawToolSummaryLabel(event.content)) {
+        log.debug(`message_sending: suppressed leaked bare tool summary label (session=${sessionKey ?? '-'})`);
+        return { cancel: true, cancelReason: 'feishu_non_card_tool_summary_suppressed' };
+      }
+      if (isBareCoreToolFailureWarning(event.content)) {
+        log.info(`message_sending: suppressed bare non-card core tool failure warning (session=${sessionKey ?? '-'})`);
+        return { cancel: true, cancelReason: 'feishu_non_card_tool_failure_warning_suppressed' };
+      }
+    }
+  }
+
+  // 3. Record route hint for downstream outbound sendText/sendPayload
+  const effectiveAccountId = ctx?.accountId ?? event?.metadata?.accountId ?? sessionScope?.accountId;
+  const effectiveThreadId =
+    (typeof event?.threadId === 'string' && event.threadId.trim()) || sessionScope?.threadId;
+  if (sessionKey && (normalizedTarget || sessionScope?.targetId)) {
+    recordOutboundSessionRouteHint({
+      accountId: effectiveAccountId,
+      targetId: normalizedTarget ?? sessionScope?.targetId,
+      sessionKey,
+      threadId: effectiveThreadId,
+      runId,
       sessionId: resolveSessionIdForKey(sessionKey),
     });
   }

@@ -27,15 +27,18 @@ export function sanitizeFeishuMessageId(messageId: string | null | undefined): s
 export interface FeishuSessionScope {
   kind: 'group' | 'direct';
   targetId: string;
+  accountId?: string;
   threadId?: string;
 }
 
 /**
- * Extract the originating Feishu chat/DM and optional thread scope from an
- * OpenClaw session key, e.g.:
+ * Extract the originating Feishu chat/DM, optional accountId, and optional
+ * thread scope from an OpenClaw session key, e.g.:
  *   - `agent:bill-sentinel:feishu:group:oc_xxx:thread:om_yyy`
  *   - `agent:bill-sentinel:feishu:group:oc_xxx:sender:ou_zzz`
  *   - `agent:bill-sentinel:feishu:direct:ou_zzz`
+ *   - `agent:bill-sentinel:feishu:bill-sentinel:direct:ou_zzz`
+ *   - `agent:bill-sentinel:feishu:bill-sentinel:group:oc_xxx:thread:om_yyy`
  */
 export function parseFeishuSessionScope(sessionKey: string | null | undefined): FeishuSessionScope | undefined {
   const raw = sessionKey?.trim();
@@ -43,14 +46,28 @@ export function parseFeishuSessionScope(sessionKey: string | null | undefined): 
   const parts = raw.split(':');
   const feishuIdx = parts.findIndex((p) => p.toLowerCase() === 'feishu');
   if (feishuIdx < 0 || feishuIdx + 2 >= parts.length) return undefined;
-  const kindRaw = parts[feishuIdx + 1]?.toLowerCase();
-  const targetId = parts[feishuIdx + 2]?.trim();
+
+  let accountId: string | undefined;
+  let kindIdx = feishuIdx + 1;
+  const candidateKind = parts[kindIdx]?.toLowerCase();
+  if (candidateKind !== 'group' && candidateKind !== 'direct' && candidateKind !== 'dm') {
+    const nextKind = parts[kindIdx + 1]?.toLowerCase();
+    if (nextKind === 'group' || nextKind === 'direct' || nextKind === 'dm') {
+      accountId = parts[kindIdx]?.trim() || undefined;
+      kindIdx += 1;
+    } else {
+      return undefined;
+    }
+  }
+
+  const kindRaw = parts[kindIdx]?.toLowerCase();
+  const targetId = parts[kindIdx + 1]?.trim();
   if (!targetId) return undefined;
   if (kindRaw !== 'group' && kindRaw !== 'direct' && kindRaw !== 'dm') return undefined;
   const kind: 'group' | 'direct' = kindRaw === 'group' ? 'group' : 'direct';
 
   let threadId: string | undefined;
-  for (let i = feishuIdx + 3; i + 1 < parts.length; i += 2) {
+  for (let i = kindIdx + 2; i + 1 < parts.length; i += 2) {
     const seg = parts[i]?.toLowerCase();
     if (seg === 'thread' || seg === 'topic') {
       const val = parts[i + 1]?.trim();
@@ -61,6 +78,7 @@ export function parseFeishuSessionScope(sessionKey: string | null | undefined): 
   return {
     kind,
     targetId,
+    ...(accountId ? { accountId } : {}),
     ...(threadId ? { threadId } : {}),
   };
 }

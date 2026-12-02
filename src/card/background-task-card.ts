@@ -19,7 +19,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ClawdbotConfig } from '../core/sdk-compat';
 import { larkLogger } from '../core/lark-logger';
-import { stripFeishuTargetPrefix } from '../core/feishu-message-id';
+import {
+  isValidFeishuMessageId,
+  parseFeishuSessionScope,
+  stripFeishuTargetPrefix,
+} from '../core/feishu-message-id';
 import type { FeishuSendResult } from '../messaging/types';
 import { sendCardByCardIdLark } from '../messaging/outbound/deliver';
 import { createCardEntity, updateCardKitCard } from './cardkit';
@@ -256,6 +260,59 @@ function extractResultDetails(result: unknown): Record<string, unknown> | undefi
 const STILL_RUNNING_EXEC_RE =
   /Command still running\s*\(session\s+([A-Za-z0-9._:-]+)|Background\s+(?:exec|process|session)\b[^\n]{0,80}\b(?:started|running)/i;
 const PROCESS_TERMINAL_RE = /Process exited|killed|terminated|not found|no such session|completed|exited with code/i;
+const SILENT_ACK_RE = /^(?:NO_REPLY|HEARTBEAT_OK)$/i;
+const INTERNAL_YIELD_WARNING_RE = /^⚠️?\s*Turn yielded without a continuation source\b/i;
+
+function normalizeActionToolId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^openclaw:core:/, '');
+}
+
+function resolveEffectiveToolName(
+  toolName: string | undefined,
+  params?: Record<string, unknown>,
+  result?: unknown,
+): string {
+  const lower = (toolName ?? '').trim().toLowerCase();
+  if (!lower) return '';
+  if (lower === 'dispatch_action' || lower === 'tool_dispatch') {
+    const fromParams = normalizeActionToolId(params?.id ?? params?.tool ?? params?.name);
+    if (fromParams) return fromParams;
+    const details = extractResultDetails(result);
+    const toolObj = details?.tool && typeof details.tool === 'object' ? (details.tool as Record<string, unknown>) : undefined;
+    const fromResult = normalizeActionToolId(toolObj?.name ?? toolObj?.id);
+    if (fromResult) return fromResult;
+  }
+  return lower;
+}
+
+function extractYieldAcknowledgment(event: {
+  params?: Record<string, unknown>;
+  result?: unknown;
+}): string | undefined {
+  if (typeof event?.params?.acknowledgment === 'string' && event.params.acknowledgment.trim()) {
+    return event.params.acknowledgment.trim();
+  }
+  const details = extractResultDetails(event?.result);
+  if (typeof details?.acknowledgment === 'string' && details.acknowledgment.trim()) {
+    return details.acknowledgment.trim();
+  }
+  const text = extractResultText(event?.result).trim();
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (typeof parsed?.acknowledgment === 'string' && parsed.acknowledgment.trim()) {
+        return parsed.acknowledgment.trim();
+      }
+    } catch {
+      // ignore non-JSON tool result text
+    }
+  }
+  return undefined;
+}
 
 export function observeBackgroundContinuationToolStart(
   event: { toolName?: string; params?: Record<string, unknown>; runId?: string },
@@ -264,7 +321,7 @@ export function observeBackgroundContinuationToolStart(
   const sk = normalizeKey(ctx?.sessionKey);
   if (!sk) return;
   if (ctx?.sessionId) recordSessionKeyIdentity(sk, ctx.sessionId);
-  const toolName = (event?.toolName ?? '').trim().toLowerCase();
+  const toolName = resolveEffectiveToolName(event?.toolName, event?.params);
   if (!toolName) return;
   const state = getOrCreateRunContinuationState(sk, event?.runId ?? ctx?.runId);
 
@@ -291,9 +348,18 @@ export function observeBackgroundContinuationToolResult(
   const sk = normalizeKey(ctx?.sessionKey);
   if (!sk) return;
   if (ctx?.sessionId) recordSessionKeyIdentity(sk, ctx.sessionId);
-  const toolName = (event?.toolName ?? '').trim().toLowerCase();
+  const toolName = resolveEffectiveToolName(event?.toolName, event?.params, event?.result);
   if (!toolName) return;
   const state = getOrCreateRunContinuationState(sk, event?.runId ?? ctx?.runId);
+
+  if (toolName === 'sessions_yield' && !event.error) {
+    state.yielded = true;
+    return;
+  }
+  if (toolName === 'sessions_spawn' && !event.error) {
+    state.spawnedSubagent = true;
+    return;
+  }
 
   if (toolName === 'exec' || toolName === 'bash') {
     state.bgExecRequested = false;
@@ -883,6 +949,13 @@ export async function deliverBackgroundTaskCard(
 
     // Path 1: Update existing active tracker card in place
     if (existing) {
+      const prevEntry = existing.entries[existing.entries.length - 1];
+      if (prevEntry && prevEntry.text.trim() === trimmedText && existing.status === status) {
+        log.debug(
+          `skipping duplicate background task tracker update (cardId=${existing.cardId}, status=${status})`,
+        );
+        return { messageId: existing.cardMessageId ?? existing.cardId, chatId: existing.chatId };
+      }
       const nextEntries = appendStageEntry(existing.entries, trimmedText, now);
       const nextSeq = (Number.isSafeInteger(existing.sequence) ? existing.sequence : 1) + 1;
       const card = buildBackgroundTaskCard({
@@ -1086,4 +1159,98 @@ export function scheduleBackgroundTaskCardIdleFinalize(params: {
   }, delayMs);
   timer.unref?.();
   idleFinalizeTimers.set(sk, timer);
+}
+
+function resolveAccountIdForBackgroundYield(params: {
+  scopeAccountId?: string;
+  ctxAccountId?: string;
+  agentId?: string;
+  sessionKey: string;
+  cfg?: ClawdbotConfig | null;
+}): string | undefined {
+  const direct = params.scopeAccountId?.trim() || params.ctxAccountId?.trim();
+  if (direct) return direct;
+  const accountsMap = (params.cfg as { channels?: { feishu?: { accounts?: Record<string, unknown> } } } | null | undefined)
+    ?.channels?.feishu?.accounts;
+  const agentId = params.agentId?.trim();
+  if (agentId && accountsMap && typeof accountsMap === 'object' && Object.prototype.hasOwnProperty.call(accountsMap, agentId)) {
+    return agentId;
+  }
+  const existing = findActiveRecord({ sessionKey: params.sessionKey });
+  if (existing?.accountId) return existing.accountId;
+  return undefined;
+}
+
+/**
+ * In OpenClaw 2026.11, `sessions_yield({ acknowledgment })` executed inside a
+ * background `subagent_settle` wake does not emit an outbound message through
+ * the channel adapter. When no live streaming card controller owns the run,
+ * forward the yield acknowledgment directly into the Mode A tracker card so
+ * multi-stage async chains stream live in-place progress updates to Feishu.
+ */
+export async function maybeDeliverBackgroundYieldAcknowledgment(params: {
+  event: {
+    toolName?: string;
+    params?: Record<string, unknown>;
+    result?: unknown;
+    error?: unknown;
+    runId?: string;
+  };
+  ctx?: {
+    sessionKey?: string;
+    runId?: string;
+    sessionId?: string;
+    accountId?: string;
+    agentId?: string;
+  };
+  cfg?: ClawdbotConfig | null;
+  hasActiveController: boolean;
+}): Promise<FeishuSendResult | undefined> {
+  if (params.hasActiveController) return undefined;
+  if (params.event?.error) return undefined;
+  const effectiveTool = resolveEffectiveToolName(params.event?.toolName, params.event?.params, params.event?.result);
+  if (effectiveTool !== 'sessions_yield') return undefined;
+
+  const sessionKey = params.ctx?.sessionKey?.trim();
+  if (!sessionKey) return undefined;
+  const scope = parseFeishuSessionScope(sessionKey);
+  if (!scope) return undefined;
+
+  const acknowledgment = extractYieldAcknowledgment(params.event);
+  if (!acknowledgment || SILENT_ACK_RE.test(acknowledgment) || INTERNAL_YIELD_WARNING_RE.test(acknowledgment)) {
+    return undefined;
+  }
+
+  const accountId = resolveAccountIdForBackgroundYield({
+    scopeAccountId: scope.accountId,
+    ctxAccountId: params.ctx?.accountId,
+    agentId: params.ctx?.agentId,
+    sessionKey,
+    cfg: params.cfg,
+  });
+  const effectiveCfg = params.cfg ?? accountCfgCache.get((accountId ?? '').trim());
+  if (!effectiveCfg) {
+    log.debug(`background yield ack skipped: no config available (session=${sessionKey})`);
+    return undefined;
+  }
+
+  const to = scope.kind === 'direct' ? `user:${scope.targetId}` : `chat:${scope.targetId}`;
+  const replyToMessageId =
+    scope.threadId && isValidFeishuMessageId(scope.threadId) ? scope.threadId : undefined;
+  const runId = params.event?.runId ?? params.ctx?.runId;
+  const sessionId = params.ctx?.sessionId ?? resolveSessionIdForKey(sessionKey);
+
+  return deliverBackgroundTaskCard({
+    cfg: effectiveCfg,
+    to,
+    text: acknowledgment,
+    accountId,
+    replyToMessageId,
+    replyInThread: Boolean(scope.threadId),
+    threadId: scope.threadId,
+    sessionKey,
+    sessionId,
+    runId,
+    replyKind: 'progress',
+  });
 }

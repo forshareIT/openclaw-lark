@@ -227,14 +227,21 @@ export function recordOutboundSessionRouteHint(params: {
   for (const [k, v] of routeHints.entries()) {
     if (now - v.recordedAt > ROUTE_HINT_TTL_MS) routeHints.delete(k);
   }
-  routeHints.set(routeHintKey(params.accountId, target), {
+  const key = routeHintKey(params.accountId, target);
+  const existing = routeHints.get(key);
+  const sameSession =
+    existing &&
+    (!params.sessionKey?.trim() ||
+      !existing.sessionKey ||
+      existing.sessionKey.toLowerCase() === params.sessionKey.trim().toLowerCase());
+  routeHints.set(key, {
     accountId: (params.accountId ?? '').trim(),
     targetId: target,
-    sessionKey: params.sessionKey?.trim() || undefined,
-    threadId: params.threadId?.trim() || undefined,
-    runId: params.runId?.trim() || undefined,
-    replyKind: params.replyKind?.trim() || undefined,
-    sessionId: params.sessionId?.trim() || undefined,
+    sessionKey: params.sessionKey?.trim() || (sameSession ? existing.sessionKey : undefined),
+    threadId: params.threadId?.trim() || (sameSession ? existing.threadId : undefined),
+    runId: params.runId?.trim() || (sameSession ? existing.runId : undefined),
+    replyKind: params.replyKind?.trim() || (sameSession ? existing.replyKind : undefined),
+    sessionId: params.sessionId?.trim() || (sameSession ? existing.sessionId : undefined),
     recordedAt: now,
   });
 }

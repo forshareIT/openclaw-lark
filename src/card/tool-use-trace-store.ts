@@ -283,19 +283,33 @@ function recordToolUseEnd(params) {
     state.updatedAt = now;
     return true;
 }
-function finalizeToolUseTraceRun(traceKey?: any, options?: any) {
+const DEFAULT_UNMATCHED_TOOL_STATUS_ERROR = 'tool status not synchronized before completion';
+
+function finalizeToolUseTraceRun(traceKey?: any, options?: { error?: string; markYieldAsSuccess?: boolean } | any) {
     if (!traceKey)
         return 0;
     const state = traceRuns.get(traceKey);
     if (!state)
         return 0;
+    const fallbackError =
+        typeof options?.error === 'string' && options.error.trim()
+            ? options.error.trim()
+            : DEFAULT_UNMATCHED_TOOL_STATUS_ERROR;
+    const markYieldAsSuccess = options?.markYieldAsSuccess === true;
     const now = Date.now();
     let finalized = 0;
     for (const step of state.steps) {
         if (step.status !== 'running')
             continue;
-        step.status = 'error';
-        step.error = error;
+        const normalizedTool = (0, reasoning_utils_1.normalizeToolName)(step.toolName ?? '');
+        if (markYieldAsSuccess && normalizedTool === 'sessions_yield') {
+            step.status = 'success';
+            step.error = undefined;
+        }
+        else {
+            step.status = 'error';
+            step.error = fallbackError;
+        }
         step.finishedAt = now;
         step.durationMs ??= Math.max(0, now - step.startedAt);
         finalized += 1;

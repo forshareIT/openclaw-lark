@@ -11,17 +11,21 @@
 import type { OpenClawPluginApi } from './src/core/sdk-compat';
 import { emptyPluginConfigSchema } from './src/core/sdk-compat';
 import { feishuPlugin } from './src/channel/plugin';
-import { evaluateFeishuReplyPayloadSending } from './src/messaging/outbound/outbound';
+import {
+  evaluateFeishuMessageSending,
+  evaluateFeishuReplyPayloadSending,
+} from './src/messaging/outbound/outbound';
 import { markGatewayStopping } from './src/card/restart-card-recovery';
 import {
   clearBackgroundTaskCardTimers,
+  maybeDeliverBackgroundYieldAcknowledgment,
   noteRunStarted,
   observeBackgroundContinuationToolResult,
   observeBackgroundContinuationToolStart,
   recordSessionKeyIdentity,
   scheduleBackgroundTaskCardIdleFinalize,
 } from './src/card/background-task-card';
-import { LarkClient } from './src/core/lark-client';
+import { getResolvedConfig, LarkClient } from './src/core/lark-client';
 import { registerOapiTools } from './src/tools/oapi/index';
 import { registerFeishuMcpDocTools } from './src/tools/mcp/doc/index';
 import { registerFeishuOAuthTool } from './src/tools/oauth';
@@ -268,6 +272,9 @@ const plugin = {
     (api as any).on('reply_payload_sending', (event: any, ctx: any) => {
       return evaluateFeishuReplyPayloadSending(event, ctx);
     });
+    (api as any).on('message_sending', (event: any, ctx: any) => {
+      return evaluateFeishuMessageSending(event, ctx);
+    });
     (api as any).on('agent_end', async (event: any, ctx: any) => {
       const runId = event.runId ?? ctx?.runId;
       const sessionKey = ctx?.sessionKey ?? event?.sessionKey;
@@ -304,6 +311,26 @@ const plugin = {
     api.on('after_tool_call', (event, ctx) => {
       observeBackgroundContinuationToolResult(event as any, ctx as any);
       routeToolHookToActiveController('result', event, ctx);
+      if ((event.toolName === 'sessions_yield' || event.toolName === 'dispatch_action') && !event.error) {
+        const active = resolveActiveController({
+          runId: (event as any).runId ?? (ctx as any).runId,
+          sessionKey: ctx.sessionKey,
+          agentId: (ctx as any).agentId,
+          channelId: 'feishu',
+        });
+        if (!active) {
+          const fallbackCfg = LarkClient.globalConfig;
+          const resolvedCfg = fallbackCfg ? getResolvedConfig(fallbackCfg) : null;
+          void maybeDeliverBackgroundYieldAcknowledgment({
+            event: event as any,
+            ctx: ctx as any,
+            cfg: resolvedCfg,
+            hasActiveController: false,
+          }).catch((err) => {
+            log.warn(`background yield acknowledgment card delivery failed: ${String(err)}`);
+          });
+        }
+      }
       const skillEvent = extractSkillReadEvent(event, ctx);
       if (skillEvent) persistSkillEvent(skillEvent);
       if (!event.toolName.startsWith('feishu_')) return;
