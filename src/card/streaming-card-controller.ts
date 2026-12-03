@@ -70,6 +70,8 @@ const activeControllersByAlias = new Map();
 const controllerByRunId = new Map();
 const controllersByToolCallId = new Map();
 const pendingEventsByRunId = new Map();
+const observedRunStartedAt = new Map();
+const OBSERVED_RUN_TTL_MS = 10 * 60 * 1000;
 // Stamp on receipt, before asynchronous card IO can delay a prior attempt.
 const nativeEventAttempts = new WeakMap();
 const retiredRunIds = new Map();
@@ -106,6 +108,12 @@ function pruneCorrelationRegistry() {
         if (pending.expiresAt <= now)
             pendingEventsByRunId.delete(runId);
     }
+    for (const [runId, entry] of observedRunStartedAt) {
+        if (entry.expiresAt <= now)
+            observedRunStartedAt.delete(runId);
+    }
+    while (observedRunStartedAt.size > MAX_PENDING_RUNS * 4)
+        observedRunStartedAt.delete(observedRunStartedAt.keys().next().value);
     if (pendingEventsByRunId.size <= MAX_PENDING_RUNS)
         return;
     const overflow = pendingEventsByRunId.size - MAX_PENDING_RUNS;
@@ -340,7 +348,19 @@ function resolveUniqueAliasController(alias, runId) {
     const active = activeControllersByAlias.get(alias);
     if (!active)
         return undefined;
-    const candidates = [...active].filter((controller) => !controller.agentRunId || !runId || controller.agentRunId === runId);
+    const runFirstSeenAt = runId ? observedRunStartedAt.get(runId)?.startedAt : undefined;
+    const candidates = [...active].filter((controller) => {
+        if (controller.agentRunId && runId && controller.agentRunId !== runId)
+            return false;
+        // Never alias-bind an unbound controller to a run that was already
+        // observed active before this controller was constructed (for example,
+        // a non-card /steer follow-up draining concurrently with a newly queued
+        // normal message on the same sessionKey).
+        if (!controller.agentRunId && runFirstSeenAt !== undefined && runFirstSeenAt < controller.dispatchStartTime) {
+            return false;
+        }
+        return true;
+    });
     return candidates.length === 1 ? candidates[0] : undefined;
 }
 function ignoreSilentRun(input) {
@@ -355,12 +375,22 @@ function ignoreSilentRun(input) {
     }
     return silent || Boolean(runId && (silentRunIds.has(runId) || retiredRunIds.has(runId)));
 }
+function observeRunFirstSeen(runId, startedAt) {
+    if (!runId || observedRunStartedAt.has(runId))
+        return;
+    const timestamp = typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : Date.now();
+    observedRunStartedAt.set(runId, {
+        startedAt: timestamp,
+        expiresAt: timestamp + OBSERVED_RUN_TTL_MS,
+    });
+}
 function routeCorrelatedAgentEvent(input) {
     if (ignoreSilentRun(input))
         return false;
     pruneCorrelationRegistry();
     const event = sanitizeBufferedAgentEvent(input);
     const runId = normalizeCorrelationId(event.runId);
+    observeRunFirstSeen(runId, captureNativeEventArrival(event));
     const alias = normalizeSessionKey(event.sessionKey);
     const toolCallId = extractToolCallId(event);
     let controller = runId ? controllerByRunId.get(runId) : undefined;
@@ -407,6 +437,7 @@ function resolveActiveController(input) {
     const alias = normalizeSessionKey(input?.sessionKey);
     if (runId && retiredRunIds.has(runId))
         return undefined;
+    observeRunFirstSeen(runId);
     const controller = (runId ? controllerByRunId.get(runId) : undefined)
         ?? resolveUniqueAliasController(alias, runId);
     if (!controller || controller.isTerminalPhase || controller.isDeliverySuppressed)
@@ -531,6 +562,7 @@ async function routeAgentEndToActiveController(input) {
     pruneCorrelationRegistry();
     const sanitized = sanitizeBufferedAgentEvent(event);
     const runId = normalizeCorrelationId(sanitized.runId);
+    observeRunFirstSeen(runId, captureNativeEventArrival(sanitized));
     const alias = normalizeSessionKey(sanitized.sessionKey);
     let controller = runId ? controllerByRunId.get(runId) : undefined;
     controller ??= resolveUniqueAliasController(alias, runId);
@@ -584,6 +616,7 @@ function _resetActiveControllerRegistryForTesting() {
     controllerByRunId.clear();
     controllersByToolCallId.clear();
     pendingEventsByRunId.clear();
+    observedRunStartedAt.clear();
     retiredRunIds.clear();
     silentRunIds.clear();
     retiredToolCallIds.clear();

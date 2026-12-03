@@ -16,6 +16,7 @@ export interface ActiveDispatcherEntry {
   sourceMessageId?: string;
   rootMessageId?: string;
   threadId?: string;
+  requesterId?: string;
   suppressDelivery?: (reason: string) => void;
   abortCard: () => Promise<void>;
   abortController?: AbortController;

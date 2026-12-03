@@ -322,6 +322,7 @@ async function dispatchNormalMessage(
               sourceMessageId: dc.ctx.messageId,
               rootMessageId: dc.ctx.rootId,
               threadId: dc.ctx.threadId,
+              requesterId: dc.ctx.senderId,
               abortCard,
               abortController,
               suppressDelivery,
@@ -336,7 +337,7 @@ async function dispatchNormalMessage(
             dc.log(`feishu[${dc.account.accountId}]: dispatching to agent (session=${effectiveSessionKey})`);
             log.info(`dispatching to agent (session=${effectiveSessionKey})`);
 
-            const { queuedFinal, counts } = await withBotPeer(() =>
+            const dispatchResult = await withBotPeer(() =>
               dc.core.channel.reply.dispatchReplyFromConfig({
                 ctx: ctxPayload,
                 cfg: dc.accountScopedCfg,
@@ -348,6 +349,25 @@ async function dispatchNormalMessage(
                 },
               }),
             );
+            const { queuedFinal, counts } = dispatchResult;
+            const deferredToActiveRun = (dispatchResult as { deferredToActiveRun?: string } | undefined)
+              ?.deferredToActiveRun;
+
+            if (deferredToActiveRun && !queuedFinal && counts.final === 0) {
+              // Core absorbed this turn into an active run (`steer`) or its
+              // post-run follow-up queue (`followup`); this dispatcher will
+              // never receive a final reply. Suppress delivery immediately so
+              // any in-flight card creation bails out on stale createEpoch and
+              // onIdle never emits a bogus empty-reply error card.
+              suppressDelivery(`deferred_to_active_run:${deferredToActiveRun}`);
+              dc.log(
+                `feishu[${dc.account.accountId}]: dispatch deferred to active run (mode=${deferredToActiveRun}, replies=${counts.final})`,
+              );
+              log.info(
+                `dispatch deferred to active run (mode=${deferredToActiveRun}, elapsed=${ticketElapsed()}ms)`,
+              );
+              return;
+            }
 
             await withBotPeer(() => dispatcher.waitForIdle());
             markFullyComplete();

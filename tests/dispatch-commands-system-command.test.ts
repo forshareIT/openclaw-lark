@@ -53,13 +53,22 @@ vi.mock('../src/messaging/inbound/dispatch-builders', () => ({
 }));
 
 import { dispatchSystemCommand } from '../src/messaging/inbound/dispatch-commands';
+import {
+  buildQueueKey,
+  registerActiveDispatcher,
+  unregisterActiveDispatcher,
+} from '../src/channel/chat-queue';
 
-function createDispatchContext(content: string, overrides?: { chatId?: string; messageId?: string }) {
+function createDispatchContext(
+  content: string,
+  overrides?: { chatId?: string; messageId?: string; senderId?: string; threadId?: string; isThread?: boolean },
+) {
   return {
     ctx: {
       chatId: overrides?.chatId ?? 'oc_chat_1',
       messageId: overrides?.messageId ?? 'om_msg_1',
-      senderId: 'ou_sender_1',
+      senderId: overrides?.senderId ?? 'ou_sender_1',
+      threadId: overrides?.threadId,
       content,
     },
     accountScopedCfg: {} as never,
@@ -73,7 +82,7 @@ function createDispatchContext(content: string, overrides?: { chatId?: string; m
         },
       },
     },
-    isThread: false,
+    isThread: overrides?.isThread ?? false,
   } as never;
 }
 
@@ -249,6 +258,125 @@ describe('dispatchSystemCommand', () => {
       dispatchSystemCommand(createDispatchContext('/steer 容错测试'), {} as never, undefined),
     ).resolves.toBeUndefined();
     expect(addReactionFeishuMock).toHaveBeenCalledTimes(1);
+    expect(sendMessageFeishuMock).not.toHaveBeenCalled();
+  });
+
+  it('reacts on the /steer message itself even when replyToMessageId points to a topic root message', async () => {
+    dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+      deferredToActiveRun: 'steer',
+    });
+
+    await dispatchSystemCommand(
+      createDispatchContext('/steer 直接给结论', { messageId: 'om_steer_msg', threadId: 'omt_1', isThread: true }),
+      {} as never,
+      'om_topic_root',
+    );
+
+    expect(addReactionFeishuMock).toHaveBeenCalledWith({
+      cfg: {},
+      messageId: 'om_steer_msg',
+      emojiType: 'Get',
+      accountId: 'default',
+    });
+  });
+
+  it('notifies the user clearly when cross-user /steer is deferred to followup', async () => {
+    const key = buildQueueKey('default', 'oc_chat_cross', 'omt_cross');
+    const activeEntry = {
+      accountId: 'default',
+      chatId: 'oc_chat_cross',
+      threadId: 'omt_cross',
+      requesterId: 'ou_other_user',
+      abortCard: vi.fn(async () => {}),
+    };
+    registerActiveDispatcher(key, activeEntry);
+    try {
+      dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+        queuedFinal: false,
+        counts: { tool: 0, block: 0, final: 0 },
+        deferredToActiveRun: 'followup',
+      });
+
+      await dispatchSystemCommand(
+        createDispatchContext('/steer 今天天气怎么样?', {
+          chatId: 'oc_chat_cross',
+          messageId: 'om_steer_cross',
+          senderId: 'ou_owner_user',
+          threadId: 'omt_cross',
+          isThread: true,
+        }),
+        {} as never,
+        'om_steer_cross',
+      );
+
+      expect(addReactionFeishuMock).not.toHaveBeenCalled();
+      expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageFeishuMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'oc_chat_cross',
+          replyToMessageId: 'om_steer_cross',
+          replyInThread: true,
+          text: expect.stringContaining('其他成员发起'),
+        }),
+      );
+    } finally {
+      unregisterActiveDispatcher(key, activeEntry);
+    }
+  });
+
+  it('notifies the user when same-user /steer is deferred to followup and skips on comment targets', async () => {
+    const key = buildQueueKey('default', 'oc_chat_same', 'omt_same');
+    const activeEntry = {
+      accountId: 'default',
+      chatId: 'oc_chat_same',
+      threadId: 'omt_same',
+      requesterId: 'ou_same_user',
+      abortCard: vi.fn(async () => {}),
+    };
+    registerActiveDispatcher(key, activeEntry);
+    try {
+      dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+        queuedFinal: false,
+        counts: { tool: 0, block: 0, final: 0 },
+        deferredToActiveRun: 'followup',
+      });
+
+      await dispatchSystemCommand(
+        createDispatchContext('/steer 补查一下分区', {
+          chatId: 'oc_chat_same',
+          messageId: 'om_steer_same',
+          senderId: 'ou_same_user',
+          threadId: 'omt_same',
+          isThread: true,
+        }),
+        {} as never,
+        'om_steer_same',
+      );
+
+      expect(addReactionFeishuMock).not.toHaveBeenCalled();
+      expect(sendMessageFeishuMock).toHaveBeenCalledTimes(1);
+      expect(sendMessageFeishuMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          text: expect.stringContaining('收尾阶段'),
+        }),
+      );
+    } finally {
+      unregisterActiveDispatcher(key, activeEntry);
+    }
+
+    sendMessageFeishuMock.mockClear();
+    dispatchReplyWithBufferedBlockDispatcherMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+      deferredToActiveRun: 'followup',
+    });
+    await dispatchSystemCommand(
+      createDispatchContext('/steer 评论区测试', { chatId: 'comment:doc_1:reply_1' }),
+      {} as never,
+      undefined,
+    );
     expect(sendMessageFeishuMock).not.toHaveBeenCalled();
   });
 });

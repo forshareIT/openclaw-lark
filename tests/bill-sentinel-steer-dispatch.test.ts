@@ -5,11 +5,13 @@ const {
   createFeishuReplyDispatcherMock,
   dispatchReplyFromConfigMock,
   dispatchSystemCommandMock,
+  registerActiveDispatcherMock,
 } = vi.hoisted(() => ({
   buildDispatchContextMock: vi.fn(),
   createFeishuReplyDispatcherMock: vi.fn(),
   dispatchReplyFromConfigMock: vi.fn(),
   dispatchSystemCommandMock: vi.fn(),
+  registerActiveDispatcherMock: vi.fn(() => true),
 }));
 
 vi.mock('../src/messaging/inbound/dispatch-context', () => ({
@@ -42,7 +44,7 @@ vi.mock('../src/card/reply-dispatcher', () => ({
 
 vi.mock('../src/channel/chat-queue', () => ({
   buildQueueKey: vi.fn(() => 'queue-key'),
-  registerActiveDispatcher: vi.fn(() => true),
+  registerActiveDispatcher: registerActiveDispatcherMock,
   isRecalledMessageOrTopic: vi.fn(() => false),
   threadScopedKey: vi.fn(() => 'thread-key'),
   unregisterActiveDispatcher: vi.fn(),
@@ -225,4 +227,48 @@ describe('dispatchToAgent /steer and /btw channel selection', () => {
     expect(dispatchSystemCommandMock).toHaveBeenCalledOnce();
     expect(createFeishuReplyDispatcherMock).not.toHaveBeenCalled();
   });
+
+  it.each(['followup', 'steer'] as const)(
+    'suppresses card delivery and skips markFullyComplete when normal dispatch is deferred (%s)',
+    async (mode) => {
+      const suppressDelivery = vi.fn();
+      const markFullyComplete = vi.fn();
+      const markDispatchIdle = vi.fn(async () => {});
+      createFeishuReplyDispatcherMock.mockReturnValueOnce({
+        dispatcher: { waitForIdle: vi.fn(async () => {}) },
+        replyOptions: {},
+        markDispatchIdle,
+        markFullyComplete,
+        abortCard: vi.fn(async () => {}),
+        suppressDelivery,
+      });
+      dispatchReplyFromConfigMock.mockResolvedValueOnce({
+        queuedFinal: false,
+        counts: { tool: 0, block: 0, final: 0 },
+        deferredToActiveRun: mode,
+      });
+
+      const dc = makeContext('babi_data.tag_object_info');
+      dc.core.channel.commands.isControlCommandMessage = vi.fn(() => false);
+      buildDispatchContextMock.mockReturnValue(dc);
+
+      await dispatchToAgent({
+        ctx: dc.ctx as never,
+        mediaPayload: {},
+        account: dc.account as never,
+        accountScopedCfg: {} as never,
+        historyLimit: 0,
+        commandAuthorized: true,
+        inboundQueueLane: 'main',
+      });
+
+      expect(registerActiveDispatcherMock).toHaveBeenCalledWith(
+        'queue-key',
+        expect.objectContaining({ requesterId: 'ou_user_1' }),
+      );
+      expect(suppressDelivery).toHaveBeenCalledWith(`deferred_to_active_run:${mode}`);
+      expect(markFullyComplete).not.toHaveBeenCalled();
+      expect(markDispatchIdle).toHaveBeenCalledOnce();
+    },
+  );
 });
