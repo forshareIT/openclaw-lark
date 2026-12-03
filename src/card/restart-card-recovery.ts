@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { larkLogger } from '../core/lark-logger';
-import { stripFeishuTargetPrefix } from '../core/feishu-message-id';
+import { parseFeishuSessionScope, stripFeishuTargetPrefix } from '../core/feishu-message-id';
 
 const log = larkLogger('card/restart-recovery');
 
@@ -67,6 +67,31 @@ function normalizeKey(v: string | null | undefined): string {
 
 function normalizeBareTarget(v: string | null | undefined): string {
   return stripFeishuTargetPrefix(v) ?? '';
+}
+
+/**
+ * In Feishu DMs, inbound card creation records the P2P chat_id (`oc_...`),
+ * whereas post-restart outbound delivery routes to the user's open_id (`ou_...`)
+ * encoded in `sessionKey` (`...:direct:ou_...`). Allow `oc_...` <-> `ou_...`
+ * matching strictly for `direct` scopes; `group` scopes always require exact
+ * `chatId` equality to preserve cross-group and group->DM isolation.
+ */
+function matchesRecoveryTargetChat(
+  rec: Pick<RestartRecoveryCardRecord, 'sessionKey' | 'chatId'>,
+  chat: string,
+  exactSessionMatch: boolean,
+): boolean {
+  if (!chat) return true;
+  const chatLower = chat.toLowerCase();
+  if (rec.chatId.toLowerCase() === chatLower) return true;
+  const scope = parseFeishuSessionScope(rec.sessionKey);
+  if (scope?.kind !== 'direct') return false;
+  const scopeTargetLower = scope.targetId.toLowerCase();
+  if (scopeTargetLower === chatLower) return true;
+  if (exactSessionMatch && rec.chatId.toLowerCase() === scopeTargetLower && chatLower.startsWith('oc_')) {
+    return true;
+  }
+  return false;
 }
 
 function loadRecords(now = Date.now()): RestartRecoveryCardRecord[] {
@@ -152,7 +177,12 @@ export function clearRestartRecoveryCard(params: {
   const thread = params.threadId?.trim() || '';
   const kept = records.filter((item) => {
     if (sk && item.sessionKey === sk) return false;
-    if (chat && item.chatId === chat && (!acc || item.accountId === acc) && (item.threadId ?? '') === thread) {
+    if (
+      chat &&
+      matchesRecoveryTargetChat(item, chat, false) &&
+      (!acc || item.accountId === acc) &&
+      (item.threadId ?? '') === thread
+    ) {
       return false;
     }
     return true;
@@ -176,11 +206,11 @@ export function findRestartRecoveryCard(params: {
   const chat = normalizeBareTarget(params.chatId);
   const thread = params.threadId?.trim() || '';
 
-  // 1. Exact sessionKey match (also guard against chat mismatch)
+  // 1. Exact sessionKey match (strict chatId match for groups; DM allows oc_ <-> direct:ou_)
   if (sk) {
     for (let i = records.length - 1; i >= 0; i -= 1) {
       const rec = records[i];
-      if (rec.sessionKey === sk && (!chat || rec.chatId === chat) && (!acc || rec.accountId === acc)) {
+      if (rec.sessionKey === sk && matchesRecoveryTargetChat(rec, chat, true) && (!acc || rec.accountId === acc)) {
         return rec;
       }
     }
@@ -188,10 +218,25 @@ export function findRestartRecoveryCard(params: {
 
   // 2. Exact (accountId, chatId, threadId) match — strictly require threadId equality
   // so a thread recovery card never captures a main-chat send or vice versa.
+  // For DM records whose inbound chatId was `oc_...`, also match outbound `ou_...`
+  // against the `direct:<ou_...>` target encoded in `rec.sessionKey`.
+  // When caller supplies a sessionKey, refuse to cross-match a record from a different scope.
+  const queryScope = sk ? parseFeishuSessionScope(sk) : undefined;
   if (chat) {
     for (let i = records.length - 1; i >= 0; i -= 1) {
       const rec = records[i];
-      if (rec.chatId === chat && (!acc || rec.accountId === acc) && (rec.threadId ?? '') === thread) {
+      if (queryScope) {
+        const recScope = parseFeishuSessionScope(rec.sessionKey);
+        if (
+          recScope &&
+          (recScope.kind !== queryScope.kind ||
+            recScope.targetId.toLowerCase() !== queryScope.targetId.toLowerCase() ||
+            (recScope.threadId ?? '') !== (queryScope.threadId ?? ''))
+        ) {
+          continue;
+        }
+      }
+      if (matchesRecoveryTargetChat(rec, chat, false) && (!acc || rec.accountId === acc) && (rec.threadId ?? '') === thread) {
         return rec;
       }
     }

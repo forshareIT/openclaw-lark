@@ -825,6 +825,24 @@ function scopeMemoryKey(params: {
   return `chat:${(params.accountId ?? '').trim()}|${normalizeBareTarget(params.chatId)}|${params.threadId?.trim() || ''}`;
 }
 
+function matchesTrackerTargetChat(
+  rec: Pick<BackgroundTaskCardRecord, 'sessionKey' | 'chatId'>,
+  chat: string,
+  exactSessionMatch: boolean,
+): boolean {
+  if (!chat) return true;
+  const chatLower = chat.toLowerCase();
+  if (rec.chatId.toLowerCase() === chatLower) return true;
+  const scope = parseFeishuSessionScope(rec.sessionKey);
+  if (scope?.kind !== 'direct') return false;
+  const scopeTargetLower = scope.targetId.toLowerCase();
+  if (scopeTargetLower === chatLower) return true;
+  if (exactSessionMatch && rec.chatId.toLowerCase() === scopeTargetLower && chatLower.startsWith('oc_')) {
+    return true;
+  }
+  return false;
+}
+
 function findActiveRecord(params: {
   sessionKey?: string | null;
   accountId?: string | null;
@@ -843,15 +861,27 @@ function findActiveRecord(params: {
   if (sk) {
     for (let i = records.length - 1; i >= 0; i -= 1) {
       const rec = records[i];
-      if (rec.sessionKey === sk && (!chat || rec.chatId === chat) && (!acc || rec.accountId === acc)) {
+      if (rec.sessionKey === sk && matchesTrackerTargetChat(rec, chat, true) && (!acc || rec.accountId === acc)) {
         return rec;
       }
     }
   }
+  const queryScope = sk ? parseFeishuSessionScope(sk) : undefined;
   if (chat) {
     for (let i = records.length - 1; i >= 0; i -= 1) {
       const rec = records[i];
-      if (rec.chatId === chat && (!acc || rec.accountId === acc) && (rec.threadId ?? '') === thread) {
+      if (queryScope) {
+        const recScope = parseFeishuSessionScope(rec.sessionKey);
+        if (
+          recScope &&
+          (recScope.kind !== queryScope.kind ||
+            recScope.targetId.toLowerCase() !== queryScope.targetId.toLowerCase() ||
+            (recScope.threadId ?? '') !== (queryScope.threadId ?? ''))
+        ) {
+          continue;
+        }
+      }
+      if (matchesTrackerTargetChat(rec, chat, false) && (!acc || rec.accountId === acc) && (rec.threadId ?? '') === thread) {
         return rec;
       }
     }
@@ -924,7 +954,7 @@ export function clearBackgroundTaskCard(params: {
     for (const [k, item] of memoryRecords.entries()) {
       if (
         (sk && item.sessionKey === sk) ||
-        (chat && item.chatId === chat && (!acc || item.accountId === acc) && (item.threadId ?? '') === thread)
+        (chat && matchesTrackerTargetChat(item, chat, false) && (!acc || item.accountId === acc) && (item.threadId ?? '') === thread)
       ) {
         memoryRecords.delete(k);
       }
@@ -936,7 +966,7 @@ export function clearBackgroundTaskCard(params: {
   if (records.length === 0) return;
   const kept = records.filter((item) => {
     if (sk && item.sessionKey === sk) return false;
-    if (chat && item.chatId === chat && (!acc || item.accountId === acc) && (item.threadId ?? '') === thread) {
+    if (chat && matchesTrackerTargetChat(item, chat, false) && (!acc || item.accountId === acc) && (item.threadId ?? '') === thread) {
       return false;
     }
     return true;

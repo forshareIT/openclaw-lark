@@ -420,6 +420,96 @@ describe("in-place restart-interrupted card recovery", () => {
 
     expect(findRestartRecoveryCard({ sessionKey: sk })).toBeUndefined();
   });
+
+  it("repro d6950c23: updates original DM CardKit card in place when inbound saved oc_ chatId and post-restart outbound sends to user:ou_ openId", async () => {
+    const sk = "agent:bill-sentinel:feishu:bill-sentinel:direct:ou_f4a5c2472d0232308841d4899fe03169";
+    saveRestartRecoveryCard({
+      sessionKey: sk,
+      accountId: "bill-sentinel",
+      chatId: "oc_9bb0bbad4b67d1f08ce9513bcafb2d8f",
+      replyToMessageId: "om_x100b7e3468e1dca8e84b142f0aaf46a",
+      replyInThread: false,
+      cardId: "7714668781918654215",
+      cardMessageId: "om_x100b7e346896fcacb4cbb21b20722fa",
+      sequence: 6,
+      resolvedFooter: { status: true, elapsed: true, sessionId: true },
+      sessionId: "d6950c23-a2da-4979-b68f-5b7d9b4ab94f",
+      createdAt: Date.now() - 40_000,
+      abortedAt: Date.now() - 10_000,
+    });
+
+    const cardCreateMock = vi.fn();
+    const cardUpdateMock = vi.fn(async () => ({ code: 0, msg: "success" }));
+    const msgCreateMock = vi.fn();
+    const msgReplyMock = vi.fn();
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: {
+        cardkit: { v1: { card: { create: cardCreateMock, update: cardUpdateMock } } },
+        im: { message: { create: msgCreateMock, reply: msgReplyMock } },
+      },
+    } as any);
+
+    // Post-restart DM outbound sends to `user:ou_...` instead of `chat:oc_...`
+    evaluateFeishuReplyPayloadSending(
+      { kind: "final", channel: "feishu", sessionKey: sk, payload: { text: "**核心判断**：重启恢复完成。" } },
+      { channelId: "feishu", accountId: "bill-sentinel", conversationId: "user:ou_f4a5c2472d0232308841d4899fe03169", sessionKey: sk },
+    );
+
+    const res = await feishuOutbound.sendText!({
+      cfg: dummyCfg,
+      to: "user:ou_f4a5c2472d0232308841d4899fe03169",
+      text: "**核心判断**：重启恢复完成。",
+      accountId: "bill-sentinel",
+    });
+
+    // Must update original card 7714668781918654215 in place (seq=7), NOT create a new background tracker card!
+    expect(cardUpdateMock).toHaveBeenCalledTimes(1);
+    expect(cardUpdateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: { card_id: "7714668781918654215" },
+        data: expect.objectContaining({ sequence: 7 }),
+      }),
+    );
+    expect(cardCreateMock).not.toHaveBeenCalled();
+    expect(msgCreateMock).not.toHaveBeenCalled();
+    expect(msgReplyMock).not.toHaveBeenCalled();
+    expect(res.messageId).toBe("om_x100b7e346896fcacb4cbb21b20722fa");
+    expect(findRestartRecoveryCard({ sessionKey: sk, accountId: "bill-sentinel", chatId: "ou_f4a5c2472d0232308841d4899fe03169" })).toBeUndefined();
+  });
+
+  it("matches DM recovery card by direct:ou_ fallback without sessionKey while strictly isolating group recovery cards", () => {
+    const dmSk = "agent:bill-sentinel:feishu:bill-sentinel:direct:ou_dm_user_1";
+    saveRestartRecoveryCard({
+      sessionKey: dmSk,
+      accountId: "bill-sentinel",
+      chatId: "oc_dm_p2p_chat_1",
+      replyInThread: false,
+      cardId: "card_dm_1",
+      sequence: 3,
+      createdAt: Date.now() - 20_000,
+      abortedAt: Date.now() - 5_000,
+    });
+    const groupSk = "agent:bill-sentinel:feishu:group:oc_group_iso_1";
+    saveRestartRecoveryCard({
+      sessionKey: groupSk,
+      accountId: "bill-sentinel",
+      chatId: "oc_group_iso_1",
+      replyInThread: false,
+      cardId: "card_group_1",
+      sequence: 5,
+      createdAt: Date.now() - 20_000,
+      abortedAt: Date.now() - 5_000,
+    });
+
+    // DM lookup by ou_ without sessionKey succeeds via direct scope targetId
+    expect(findRestartRecoveryCard({ accountId: "bill-sentinel", chatId: "ou_dm_user_1" })?.cardId).toBe("card_dm_1");
+    // Unrelated DM user does not match
+    expect(findRestartRecoveryCard({ accountId: "bill-sentinel", chatId: "ou_other_user" })).toBeUndefined();
+    // Group card is NEVER matched by a DM open_id or another group chatId
+    expect(findRestartRecoveryCard({ sessionKey: groupSk, accountId: "bill-sentinel", chatId: "ou_dm_user_1" })).toBeUndefined();
+    expect(findRestartRecoveryCard({ sessionKey: groupSk, accountId: "bill-sentinel", chatId: "oc_group_other" })).toBeUndefined();
+    expect(findRestartRecoveryCard({ sessionKey: groupSk, accountId: "bill-sentinel", chatId: "oc_group_iso_1" })?.cardId).toBe("card_group_1");
+  });
 });
 
 describe("outbound NO_REPLY and bare core tool-failure warning suppression (custom.14)", () => {
