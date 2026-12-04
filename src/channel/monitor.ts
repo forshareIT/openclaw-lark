@@ -12,7 +12,11 @@
 import { loadRuntimeConfig, type ClawdbotConfig, type RuntimeEnv } from '../core/sdk-compat';
 import type { HistoryEntry } from 'openclaw/plugin-sdk/reply-history';
 import { getEnabledLarkAccounts, getLarkAccount } from '../core/accounts';
-import { LarkClient } from '../core/lark-client';
+import {
+  DEFAULT_WS_HANDSHAKE_TIMEOUT_MS,
+  DEFAULT_WS_PING_TIMEOUT_SEC,
+  LarkClient,
+} from '../core/lark-client';
 import { larkLogger } from '../core/lark-logger';
 import { drainShutdownHooks } from '../core/shutdown-hooks';
 import { MessageDedup } from '../messaging/inbound/dedup';
@@ -123,8 +127,22 @@ async function monitorSingleAccount(params: {
       } else {
         error(`feishu[${accountId}]: bot open_id unresolved at startup; will lazily retry on inbound events`);
       }
-      log(`feishu[${accountId}]: WebSocket client started`);
+      log(
+        `feishu[${accountId}]: WebSocket client started (pingTimeout=${DEFAULT_WS_PING_TIMEOUT_SEC}s, handshakeTimeout=${DEFAULT_WS_HANDSHAKE_TIMEOUT_MS}ms)`,
+      );
       mlog.info(`websocket started for account ${accountId}`);
+    },
+    onReconnecting: () => {
+      log(`feishu[${accountId}]: WebSocket reconnecting...`);
+      mlog.warn(`websocket reconnecting for account ${accountId}`);
+    },
+    onReconnected: () => {
+      log(`feishu[${accountId}]: WebSocket reconnected`);
+      mlog.info(`websocket reconnected for account ${accountId}`);
+    },
+    onError: (err) => {
+      error(`feishu[${accountId}]: WebSocket fatal error: ${err?.message ?? String(err)}`);
+      mlog.error(`websocket fatal error for account ${accountId}: ${err?.message ?? String(err)}`);
     },
   });
 

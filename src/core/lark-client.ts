@@ -70,6 +70,25 @@ const BRAND_TO_DOMAIN: Record<string, Lark.Domain> = {
   lark: Lark.Domain.Lark,
 };
 
+/**
+ * Default WebSocket pong watchdog timeout (seconds).
+ *
+ * When a NAT/IPv6 path silently drops a long-lived Feishu WebSocket without
+ * delivering TCP RST/FIN, leaving `wsConfig.pingTimeout` unset lets the
+ * connection sit half-open for minutes until OS TCP retries expire — dropping
+ * inbound Feishu events in that window. Feishu servers normally reply with a
+ * pong frame within ~50ms, so 15s safely tolerates transient jitter while
+ * terminating dead sockets fast enough to stay within Feishu's delivery retry
+ * window.
+ */
+export const DEFAULT_WS_PING_TIMEOUT_SEC = 15;
+
+/**
+ * Default WebSocket handshake timeout (milliseconds) so reconnect attempts
+ * cannot hang indefinitely on wedged DNS/NAT paths.
+ */
+export const DEFAULT_WS_HANDSHAKE_TIMEOUT_MS = 15_000;
+
 /** Map a `LarkBrand` to the SDK `domain` parameter. */
 function resolveBrand(brand: LarkBrand | undefined): Lark.Domain | string {
   return BRAND_TO_DOMAIN[brand ?? 'feishu'] ?? brand!.replace(/\/+$/, '');
@@ -461,8 +480,24 @@ export class LarkClient {
     autoProbe?: boolean;
     startupProbeRetryDelaysMs?: readonly number[];
     onReady?: () => void;
+    onReconnecting?: () => void;
+    onReconnected?: () => void;
+    onError?: (err: Error) => void;
+    pingTimeoutSec?: number;
+    handshakeTimeoutMs?: number;
   }): Promise<void> {
-    const { handlers, abortSignal, autoProbe = true, startupProbeRetryDelaysMs, onReady } = opts;
+    const {
+      handlers,
+      abortSignal,
+      autoProbe = true,
+      startupProbeRetryDelaysMs,
+      onReady,
+      onReconnecting,
+      onReconnected,
+      onError,
+      pingTimeoutSec,
+      handshakeTimeoutMs,
+    } = opts;
 
     if (autoProbe) {
       await this.probeStartupIdentity(abortSignal, startupProbeRetryDelaysMs);
@@ -491,11 +526,36 @@ export class LarkClient {
       this._wsClient = null;
     }
 
+    const effectivePingTimeoutSec =
+      typeof pingTimeoutSec === 'number' && Number.isFinite(pingTimeoutSec) && pingTimeoutSec > 0
+        ? pingTimeoutSec
+        : DEFAULT_WS_PING_TIMEOUT_SEC;
+    const effectiveHandshakeTimeoutMs =
+      typeof handshakeTimeoutMs === 'number' && Number.isFinite(handshakeTimeoutMs) && handshakeTimeoutMs > 0
+        ? handshakeTimeoutMs
+        : DEFAULT_WS_HANDSHAKE_TIMEOUT_MS;
+
     this._wsClient = new Lark.WSClient({
       appId,
       appSecret,
       domain: resolveBrand(this.account.brand),
       loggerLevel: Lark.LoggerLevel.info,
+      handshakeTimeoutMs: effectiveHandshakeTimeoutMs,
+      wsConfig: {
+        pingTimeout: effectivePingTimeoutSec,
+      },
+      onReconnecting: () => {
+        log.warn(`WebSocket reconnecting`, { accountId: this.accountId });
+        onReconnecting?.();
+      },
+      onReconnected: () => {
+        log.info(`WebSocket reconnected`, { accountId: this.accountId });
+        onReconnected?.();
+      },
+      onError: (err: Error) => {
+        log.error(`WebSocket fatal error: ${err?.message ?? String(err)}`, { accountId: this.accountId });
+        onError?.(err);
+      },
     });
 
     // SDK 的 handleEventData 只处理 type="event"，card action 回调是 type="card" 会被丢弃。
