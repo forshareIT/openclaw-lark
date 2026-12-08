@@ -43,6 +43,28 @@ const INCOMPLETE_REPLY_TEXT = '本次调查尚未完成，未取得可交付的�
 const NATIVE_HEARTBEAT_MS = 15_000;
 const DEFAULT_TRANSPORT_RETRY_DELAYS_MS = [400, 1200];
 const MAX_CONSECUTIVE_STREAM_TRANSPORT_FAILURES = 5;
+function silentReplyTokenUpper() {
+    const raw = typeof reply_runtime_1.SILENT_REPLY_TOKEN === 'string' && reply_runtime_1.SILENT_REPLY_TOKEN.trim()
+        ? reply_runtime_1.SILENT_REPLY_TOKEN.trim()
+        : 'NO_REPLY';
+    return raw.toUpperCase();
+}
+function isExactSilentReplyToken(value) {
+    if (typeof value !== 'string')
+        return false;
+    const trimmed = value.trim();
+    if (!trimmed)
+        return false;
+    return trimmed.toUpperCase() === silentReplyTokenUpper();
+}
+function isSilentReplyPrefix(value) {
+    if (typeof value !== 'string')
+        return false;
+    const trimmed = value.trim();
+    if (!trimmed)
+        return false;
+    return silentReplyTokenUpper().startsWith(trimmed.toUpperCase());
+}
 // Local arrival times survive sanitizing/buffering; never trust a payload timestamp.
 const nativeEventReceivedAt = new WeakMap();
 function captureNativeEventArrival(event) {
@@ -475,6 +497,30 @@ function isCommentaryTextBlock(block) {
     }
     return false;
 }
+function extractAssistantVisibleTextBlocks(message, { skipCommentary = false } = {}) {
+    if (!message || typeof message !== 'object' || message.role !== 'assistant')
+        return null;
+    if (message.stopReason === 'error' || message.stopReason === 'aborted')
+        return null;
+    if (!Array.isArray(message.content) || message.content.length === 0)
+        return null;
+    const textParts = [];
+    for (const block of message.content) {
+        if (!block || typeof block !== 'object' || block.type !== 'text')
+            continue;
+        if (skipCommentary && isCommentaryTextBlock(block))
+            return null;
+        if (typeof block.text === 'string' && block.text.trim()) {
+            textParts.push(block.text.trim());
+        }
+    }
+    if (textParts.length === 0)
+        return null;
+    const combined = textParts.join('\n\n');
+    const split = (0, builder_1.splitReasoningText)(combined);
+    const cleaned = (split.answerText ?? (0, builder_1.stripReasoningTags)(combined)).trim();
+    return cleaned || null;
+}
 function extractPreToolProgressFromAssistantMessage(message) {
     if (!message || typeof message !== 'object' || message.role !== 'assistant')
         return null;
@@ -486,22 +532,8 @@ function extractPreToolProgressFromAssistantMessage(message) {
         (block.type === 'toolCall' || block.type === 'tool_use' || block.type === 'tool-call'));
     if (!hasToolCall)
         return null;
-    const textParts = [];
-    for (const block of message.content) {
-        if (!block || typeof block !== 'object' || block.type !== 'text')
-            continue;
-        if (isCommentaryTextBlock(block))
-            return null;
-        if (typeof block.text === 'string' && block.text.trim()) {
-            textParts.push(block.text.trim());
-        }
-    }
-    if (textParts.length === 0)
-        return null;
-    const combined = textParts.join('\n\n');
-    const split = (0, builder_1.splitReasoningText)(combined);
-    const cleaned = (split.answerText ?? (0, builder_1.stripReasoningTags)(combined)).trim();
-    if (!cleaned || cleaned === reply_runtime_1.SILENT_REPLY_TOKEN)
+    const cleaned = extractAssistantVisibleTextBlocks(message, { skipCommentary: true });
+    if (!cleaned || isExactSilentReplyToken(cleaned))
         return null;
     return cleaned;
 }
@@ -516,6 +548,10 @@ function extractPreToolProgressFromAssistantMessage(message) {
  * models stream live progress into the Feishu card and preserve it in collapsed
  * `过程更新`, without ever capturing final answers or rejected candidates and without
  * mutating the persisted message.
+ *
+ * It also observes terminal assistant messages whose sole visible text is exact
+ * `NO_REPLY`, so an already-created streaming placeholder card can close gently
+ * instead of rendering an error fallback when the model deliberately chose silence.
  */
 function routePreToolAssistantMessageToActiveController(event, ctx) {
     if (ignoreSilentRun({
@@ -524,8 +560,13 @@ function routePreToolAssistantMessageToActiveController(event, ctx) {
         silentExpected: ctx?.silentExpected ?? event?.silentExpected,
     }))
         return;
-    const text = extractPreToolProgressFromAssistantMessage(event?.message);
-    if (!text)
+    const message = event?.message;
+    const text = extractPreToolProgressFromAssistantMessage(message);
+    const hasToolCall = Array.isArray(message?.content) && message.content.some((block) => block && typeof block === 'object' &&
+        (block.type === 'toolCall' || block.type === 'tool_use' || block.type === 'tool-call'));
+    const terminalText = !hasToolCall ? extractAssistantVisibleTextBlocks(message) : null;
+    const isTerminalSilentReply = Boolean(terminalText && isExactSilentReplyToken(terminalText));
+    if (!text && !isTerminalSilentReply && !hasToolCall && !terminalText)
         return;
     const controller = resolveActiveController({
         runId: ctx?.runId ?? event?.runId,
@@ -537,7 +578,16 @@ function routePreToolAssistantMessageToActiveController(event, ctx) {
     });
     if (!controller)
         return;
-    controller.enqueuePreToolAssistantProgress(text);
+    if (isTerminalSilentReply) {
+        controller.noteDeliberateSilentReply('before_message_write');
+        return;
+    }
+    if (hasToolCall || terminalText) {
+        controller.clearDeliberateSilentReply();
+    }
+    if (text) {
+        controller.enqueuePreToolAssistantProgress(text);
+    }
 }
 /** Route sanitized host agent events to exactly one active card. */
 function routeAgentEventToActiveController(event) {
@@ -685,6 +735,7 @@ class StreamingCardController {
     completionGuard;
     completionGuardStatus = 'accepted';
     backgroundPendingInfo = null;
+    deliberateSilentReply = false;
     pendingFinalChunks = [];
     pendingBlockMediaChunks = [];
     pendingBufferedMediaUrls = [];
@@ -837,6 +888,7 @@ class StreamingCardController {
         this.completionGuard.beginAttempt({ runId });
         this.completionGuardStatus = 'accepted';
         this.backgroundPendingInfo = null;
+        this.deliberateSilentReply = false;
     }
     prepareForReplacementRun(_oldRunId, newRunId, _event) {
         this.previousAttemptModel = this.currentObservedModel();
@@ -992,8 +1044,8 @@ class StreamingCardController {
             // segment with the resolved default agent ID.
             // TODO: remove once the SDK preserves the original agent ID during the
             // request→store key round-trip.
-            const defaultAgentId = (0, agent_runtime_1.resolveDefaultAgentId)(this.deps.cfg);
-            const fallbackKey = key.replace(/^(agent):[^:]+:/, `$1:${defaultAgentId}:`);
+            const defaultAgentId = (0, agent_runtime_1.tryResolveDefaultAgentId)(this.deps.cfg);
+            const fallbackKey = defaultAgentId ? key.replace(/^(agent):[^:]+:/, `$1:${defaultAgentId}:`) : key;
             const candidateKeys = fallbackKey !== key ? [key, fallbackKey] : [key];
             // OpenClaw >=2026.11 native async SQLite/PG session store lookup (primary path)
             if (typeof agent_runtime_1.readSessionEntryAsync === 'function' && !runtime.agent?.session?.loadSessionStore) {
@@ -1701,6 +1753,7 @@ class StreamingCardController {
         this.completionGuardStatus = result.status;
         if (result.status === 'revising' || result.status === 'incomplete') {
             // Never retain a rejected candidate in answer text or progress history.
+            this.deliberateSilentReply = false;
             this.text.accumulatedText = '';
             this.text.completedText = '';
             this.text.streamingPrefix = '';
@@ -1799,6 +1852,9 @@ class StreamingCardController {
             const result = this.completionGuard.evaluate(invitation ? { ...event, lastAssistantMessage: invitation } : event, ctx);
             this.logCompletionDecision('stop', result);
             this.setCompletionGuardState(result);
+            if (!invitation && result.status !== 'revising' && result.status !== 'incomplete' && isExactSilentReplyToken(event?.lastAssistantMessage)) {
+                this.noteDeliberateSilentReply('before_finalize');
+            }
             return result.hookResult;
         }
         catch {
@@ -1822,9 +1878,14 @@ class StreamingCardController {
             this.logCompletionDecision('delivery', { status: 'accepted', reason: 'background-continuation' });
             return this.formatBackgroundContinuationReply(text, bgInfo);
         }
-        if (trimmed === reply_runtime_1.SILENT_REPLY_TOKEN) {
-            if (this.completionGuardStatus === 'revising')
+        if (isExactSilentReplyToken(trimmed)) {
+            if (this.completionGuardStatus === 'revising') {
                 this.completionGuardStatus = 'incomplete';
+                this.deliberateSilentReply = false;
+            }
+            else {
+                this.noteDeliberateSilentReply('validate_final_delivery');
+            }
             return '';
         }
         try {
@@ -1926,7 +1987,12 @@ class StreamingCardController {
             const raw = payload.text ?? '';
             const split = (0, builder_1.splitReasoningText)(raw);
             const candidate = split.answerText ?? (0, builder_1.stripReasoningTags)(raw);
-            if (candidate.trim() && candidate.trim() !== reply_runtime_1.SILENT_REPLY_TOKEN) {
+            const trimmedCandidate = candidate.trim();
+            if (trimmedCandidate && isExactSilentReplyToken(trimmedCandidate)) {
+                this.noteDeliberateSilentReply('deliver_final');
+            }
+            else if (trimmedCandidate) {
+                this.deliberateSilentReply = false;
                 this.pendingFinalChunks.push(candidate);
                 await this.ensureCardCreated();
             }
@@ -2376,7 +2442,16 @@ class StreamingCardController {
         if (this.deps.bufferFinalUntilComplete === true) {
             const trimmed = text.trim();
             if (trimmed) {
-                if (!this.sawNativePreambleInAttempt && trimmed !== reply_runtime_1.SILENT_REPLY_TOKEN) {
+                if (isExactSilentReplyToken(trimmed)) {
+                    this.noteDeliberateSilentReply('partial_reply');
+                    return;
+                }
+                if (isSilentReplyPrefix(trimmed)) {
+                    log.debug('onPartialReply: buffering NO_REPLY prefix');
+                    return;
+                }
+                this.deliberateSilentReply = false;
+                if (!this.sawNativePreambleInAttempt) {
                     this.pendingPreToolProgressText = trimmed;
                 }
                 await this.updateNativeStatus('正在整理答复…');
@@ -2402,10 +2477,14 @@ class StreamingCardController {
         this.text.lastPartialText = text;
         this.text.accumulatedText = this.text.streamingPrefix ? this.text.streamingPrefix + '\n\n' + text : text;
         // NO_REPLY 缓冲
-        if (!this.text.streamingPrefix && reply_runtime_1.SILENT_REPLY_TOKEN.startsWith(this.text.accumulatedText.trim())) {
+        if (!this.text.streamingPrefix && isSilentReplyPrefix(this.text.accumulatedText)) {
+            if (isExactSilentReplyToken(this.text.accumulatedText)) {
+                this.noteDeliberateSilentReply('partial_reply_unbuffered');
+            }
             log.debug('onPartialReply: buffering NO_REPLY prefix');
             return;
         }
+        this.deliberateSilentReply = false;
         await this.ensureCardCreated();
         if (!this.shouldProceed('onPartialReply.postCreate'))
             return;
@@ -2529,15 +2608,32 @@ class StreamingCardController {
                         });
                     }
                 }
-                const isNoReplyLeak = !this.text.completedText && reply_runtime_1.SILENT_REPLY_TOKEN.startsWith(this.text.accumulatedText.trim());
+                const trimmedAccumulated = this.text.accumulatedText.trim();
+                const isNoReplyLeak = !this.text.completedText && isSilentReplyPrefix(trimmedAccumulated);
                 const incomplete = this.completionGuardStatus === 'incomplete';
                 const isBackgroundPending = Boolean(this.backgroundPendingInfo) && !incomplete;
                 const visibleReplyText = incomplete ? INCOMPLETE_REPLY_TEXT
                     : this.text.completedText || (this.deps.bufferFinalUntilComplete === true || isNoReplyLeak ? '' : this.text.accumulatedText);
                 const hasVisibleReply = Boolean(visibleReplyText.trim());
-                const displayText = visibleReplyText || reply_dispatcher_types_1.EMPTY_REPLY_FALLBACK_TEXT;
-                if (!this.text.completedText && !this.text.accumulatedText) {
-                    log.warn('reply completed without visible text, using empty-reply fallback');
+                const isDeliberateSilent = !hasVisibleReply
+                    && !incomplete
+                    && !isBackgroundPending
+                    && (this.deliberateSilentReply || isExactSilentReplyToken(trimmedAccumulated));
+                const displayText = hasVisibleReply
+                    ? visibleReplyText
+                    : isDeliberateSilent
+                        ? reply_dispatcher_types_1.SILENT_REPLY_ACK_TEXT
+                        : reply_dispatcher_types_1.EMPTY_REPLY_FALLBACK_TEXT;
+                if (!hasVisibleReply) {
+                    if (isDeliberateSilent) {
+                        log.info('reply ended with deliberate NO_REPLY, finalizing card with gentle acknowledgment');
+                    }
+                    else if (!this.text.completedText && !this.text.accumulatedText) {
+                        log.warn('reply completed without visible text, using empty-reply fallback');
+                    }
+                    else {
+                        log.warn('reply completed without visible text after suppression, using empty-reply fallback');
+                    }
                 }
                 // 等待图片异步解析（最多 15s），避免终态卡片留占位符
                 const resolvedDisplayText = await this.imageResolver.resolveImagesAwait(displayText, 15_000);
@@ -2553,6 +2649,9 @@ class StreamingCardController {
                     incomplete ? 'failed' : hasVisibleReply ? 'completed' : 'no_reply',
                 );
                 const feedbackReady = hasVisibleReply && !incomplete && !isBackgroundPending && feedbackPersisted;
+                const showToolUseInCompleteCard = isDeliberateSilent && !(idleToolUseDisplay?.steps?.length)
+                    ? false
+                    : this.shouldDisplayToolUse;
                 const completeCardData = {
                     text: terminalContent.text,
                     progressText: this.terminalProgressText,
@@ -2561,9 +2660,9 @@ class StreamingCardController {
                     toolUseSteps: idleToolUseDisplay?.steps,
                     toolUseTitleSuffix: this.computeToolUseTitleSuffix(idleToolUseDisplay),
                     toolUseElapsedMs: this.visibleToolUseElapsedMs,
-                    showToolUse: this.shouldDisplayToolUse,
+                    showToolUse: showToolUseInCompleteCard,
                     elapsedMs: this.elapsed(),
-                    isError: !hasVisibleReply,
+                    isError: !hasVisibleReply && !isDeliberateSilent,
                     isIncomplete: incomplete,
                     isBackgroundPending,
                     footer: this.deps.resolvedFooter,
@@ -2707,20 +2806,40 @@ class StreamingCardController {
     // ------------------------------------------------------------------
     // External control
     // ------------------------------------------------------------------
+    noteDeliberateSilentReply(source = 'unknown') {
+        if (this.isTerminalPhase && this.phase !== 'creation_failed')
+            return;
+        if (!this.deliberateSilentReply) {
+            log.debug('deliberate silent reply observed', {
+                source,
+                sessionKey: this.deps.sessionKey,
+                runId: this.agentRunId,
+            });
+        }
+        this.deliberateSilentReply = true;
+    }
+    clearDeliberateSilentReply() {
+        this.deliberateSilentReply = false;
+    }
     markMediaDelivered(linkFallback = false) {
         if (this.isTerminalPhase && this.phase !== 'creation_failed')
             return;
+        this.deliberateSilentReply = false;
         this.mediaDeliverySummary = linkFallback
             ? '附件上传未成功，已发送可打开的链接。'
             : this.mediaDeliverySummary || '已发送附件。';
         this.completionGuardStatus = 'accepted';
     }
-    markFullyComplete() {
+    markFullyComplete(opts?: { deliberateSilent?: boolean }) {
         this.nativeRunEnded = true;
         this.stopNativeHeartbeat();
+        if (opts?.deliberateSilent === true) {
+            this.noteDeliberateSilentReply('dispatch_result');
+        }
         log.debug('markFullyComplete', {
             completedTextLen: this.text.completedText.length,
             accumulatedTextLen: this.text.accumulatedText.length,
+            deliberateSilentReply: this.deliberateSilentReply,
         });
         this.dispatchFullyComplete = true;
     }

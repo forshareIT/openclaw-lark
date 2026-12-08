@@ -271,4 +271,75 @@ describe('dispatchToAgent /steer and /btw channel selection', () => {
       expect(markDispatchIdle).toHaveBeenCalledOnce();
     },
   );
+
+  it('passes deliberateSilent=true to markFullyComplete when OpenClaw reports deliberateSilentTerminalReply', async () => {
+    const markFullyComplete = vi.fn();
+    const markDispatchIdle = vi.fn(async () => {});
+    createFeishuReplyDispatcherMock.mockReturnValueOnce({
+      dispatcher: { waitForIdle: vi.fn(async () => {}) },
+      replyOptions: {},
+      markDispatchIdle,
+      markFullyComplete,
+      abortCard: vi.fn(async () => {}),
+      suppressDelivery: vi.fn(),
+    });
+    dispatchReplyFromConfigMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+      deliberateSilentTerminalReply: true,
+    });
+
+    const dc = makeContext('@李枞 应该是前端的 bug');
+    dc.core.channel.commands.isControlCommandMessage = vi.fn(() => false);
+    buildDispatchContextMock.mockReturnValue(dc);
+
+    await dispatchToAgent({
+      ctx: dc.ctx as never,
+      mediaPayload: {},
+      account: dc.account as never,
+      accountScopedCfg: {} as never,
+      historyLimit: 0,
+      commandAuthorized: true,
+      inboundQueueLane: 'main',
+    });
+
+    expect(markFullyComplete).toHaveBeenCalledWith({ deliberateSilent: true });
+    expect(markDispatchIdle).toHaveBeenCalledOnce();
+  });
+
+  it('does not mark deliberateSilent when deliberateSilentTerminalReply came from beforeAgentRunBlocked', async () => {
+    const markFullyComplete = vi.fn();
+    const markDispatchIdle = vi.fn(async () => {});
+    createFeishuReplyDispatcherMock.mockReturnValueOnce({
+      dispatcher: { waitForIdle: vi.fn(async () => {}) },
+      replyOptions: {},
+      markDispatchIdle,
+      markFullyComplete,
+      abortCard: vi.fn(async () => {}),
+      suppressDelivery: vi.fn(),
+    });
+    dispatchReplyFromConfigMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+      deliberateSilentTerminalReply: true,
+      beforeAgentRunBlocked: { reason: 'policy' },
+    });
+
+    const dc = makeContext('blocked turn');
+    dc.core.channel.commands.isControlCommandMessage = vi.fn(() => false);
+    buildDispatchContextMock.mockReturnValue(dc);
+
+    await dispatchToAgent({
+      ctx: dc.ctx as never,
+      mediaPayload: {},
+      account: dc.account as never,
+      accountScopedCfg: {} as never,
+      historyLimit: 0,
+      commandAuthorized: true,
+      inboundQueueLane: 'main',
+    });
+
+    expect(markFullyComplete).toHaveBeenCalledWith();
+    expect(markDispatchIdle).toHaveBeenCalledOnce();
+  });
 });

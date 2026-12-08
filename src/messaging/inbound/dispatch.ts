@@ -370,7 +370,16 @@ async function dispatchNormalMessage(
             }
 
             await withBotPeer(() => dispatcher.waitForIdle());
-            markFullyComplete();
+            const dispatchMeta = dispatchResult as
+              | { deliberateSilentTerminalReply?: boolean; beforeAgentRunBlocked?: unknown }
+              | undefined;
+            const deliberateSilent =
+              dispatchMeta?.deliberateSilentTerminalReply === true && !dispatchMeta?.beforeAgentRunBlocked;
+            if (deliberateSilent) {
+              markFullyComplete({ deliberateSilent: true });
+            } else {
+              markFullyComplete();
+            }
 
             if (dc.isGroup && historyKey && chatHistories) {
               clearHistoryEntriesIfEnabled({

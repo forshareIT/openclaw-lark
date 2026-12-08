@@ -159,10 +159,24 @@ export async function resolveSenderCommandAuthorization(
   };
 }
 
+/**
+ * Safely resolve default agent ID without throwing under OpenClaw >=2026.11
+ * multi-agent `agents.ownership = "explicit"` configurations.
+ */
+export function tryResolveDefaultAgentId(cfg: OpenClawConfig): string | undefined {
+  try {
+    const id = resolveDefaultAgentId(cfg as Record<string, unknown>);
+    return typeof id === 'string' && id.trim() ? id.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveCandidateSessionKeys(cfg: OpenClawConfig, sessionKey: string): string[] {
   const key = sessionKey.trim().toLowerCase();
   if (!key) return [];
-  const defaultAgentId = resolveDefaultAgentId(cfg as Record<string, unknown>);
+  const defaultAgentId = tryResolveDefaultAgentId(cfg);
+  if (!defaultAgentId) return [key];
   const fallbackKey = key.replace(/^(agent):[^:]+:/, `$1:${defaultAgentId}:`);
   return fallbackKey !== key ? [key, fallbackKey] : [key];
 }

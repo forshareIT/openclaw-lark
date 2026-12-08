@@ -125,6 +125,9 @@ export const THROTTLE_CONSTANTS = {
 export const EMPTY_REPLY_FALLBACK_TEXT =
   '未生成可展示的最终答复。请使用下方会话 ID 排查。\n\nNo visible final response was produced.';
 
+export const SILENT_REPLY_ACK_TEXT =
+  '收到，这条消息看起来暂不需要我进一步处理。如需继续排查或协助，随时补充说明即可。';
+
 // ---------------------------------------------------------------------------
 // Factory params and result
 // ---------------------------------------------------------------------------
@@ -165,7 +168,7 @@ export interface FeishuReplyDispatcherResult {
   dispatcher: ReplyDispatcher;
   replyOptions: Record<string, unknown>;
   markDispatchIdle: () => void | Promise<void>;
-  markFullyComplete: () => void;
+  markFullyComplete: (opts?: { deliberateSilent?: boolean }) => void;
   abortCard: () => Promise<void>;
   suppressDelivery: (reason?: string) => void;
 }

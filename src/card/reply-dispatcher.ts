@@ -455,6 +455,11 @@ function createFeishuReplyDispatcher(params) {
             if (controller && mediaFailures > 0)
                 await controller.onError(new Error('附件发送失败。'), { kind: 'final' });
         },
+        onSkip: (_payload, info) => {
+            if (info?.kind === 'final' && info?.reason === 'silent') {
+                controller?.noteDeliberateSilentReply('dispatcher_skip');
+            }
+        },
         onError: (err, info) => {
             const task = (async () => {
                 if (controller) {
@@ -601,9 +606,9 @@ function createFeishuReplyDispatcher(params) {
             markDispatchIdle();
             await terminalIdlePromise;
         },
-        markFullyComplete: () => {
+        markFullyComplete: (opts?: { deliberateSilent?: boolean }) => {
             dispatchFullyComplete = true;
-            controller?.markFullyComplete();
+            controller?.markFullyComplete(opts);
         },
         abortCard,
         suppressDelivery,
