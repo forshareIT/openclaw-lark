@@ -278,7 +278,9 @@ describe("Mode A: single live-updating background task tracker card", () => {
     expect(createdCards[0].schema).toBe("2.0");
     expect(createdCards[0].header.template).toBe("blue");
     expect(createdCards[0].header.title.i18n_content.zh_cn).toBe("后台任务追踪 · 进行中");
-    expect(JSON.stringify(createdCards[0].body.elements)).toContain(nativeSessionId);
+    expect(JSON.stringify(createdCards[0].body.elements)).toContain(`会话 ID：${nativeSessionId}`);
+    expect(JSON.stringify(createdCards[0].body.elements)).toContain(`Session ID: ${nativeSessionId}`);
+    expect(JSON.stringify(createdCards[0].body.elements)).not.toContain(`\`${nativeSessionId}\``);
     expect(createdCards[0].body.elements.some((el: any) => el.tag === "collapsible_panel")).toBe(false);
 
     // Persisted active record exists

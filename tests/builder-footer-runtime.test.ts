@@ -126,6 +126,19 @@ describe('formatFooterRuntimeSegments', () => {
     expect(zeroCache.detailZh).toEqual(['↑ 19.5k ↓ 41', '缓存读取 0 (0%)']);
     expect(zeroCache.detailEn).toEqual(['↑ 19.5k ↓ 41', 'Cache read 0 (0%)']);
   });
+
+  it('renders sessionId without inline-code backticks so Feishu group search indexes the UUID', () => {
+    const sid = '9cfa3945-4fd8-40e4-9b1d-7bfb96883e4d';
+    const result = formatFooterRuntimeSegments({
+      footer: { status: true, sessionId: true },
+      metrics: { sessionId: sid },
+    });
+
+    expect(result.sessionZh).toBe(`会话 ID：${sid}`);
+    expect(result.sessionEn).toBe(`Session ID: ${sid}`);
+    expect(result.sessionZh).not.toContain('`');
+    expect(result.sessionEn).not.toContain('`');
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -1157,8 +1157,9 @@ export function buildBackgroundTaskCard(params: {
     `${headerSpec.enFooterPrefix} · Updated ${updateClock} · ${stageCount} stage${stageCount === 1 ? '' : 's'}${elapsedPartEn}`,
   ];
   if (sid) {
-    zhFooterLines.push(`会话 ID：\`${sid}\``);
-    enFooterLines.push(`Session ID: \`${sid}\``);
+    // Plain text (no inline-code backticks) so Feishu CardKit 2.0 chat search matches the session UUID.
+    zhFooterLines.push(`会话 ID：${sid}`);
+    enFooterLines.push(`Session ID: ${sid}`);
   }
 
   elements.push({

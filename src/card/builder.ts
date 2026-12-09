@@ -272,8 +272,10 @@ function formatFooterRuntimeSegments(params) {
             .replace(/[^A-Za-z0-9._:-]/g, '')
             .slice(0, 128);
         if (sessionId) {
-            sessionZh = `会话 ID：\`${sessionId}\``;
-            sessionEn = `Session ID: \`${sessionId}\``;
+            // Render plain text (no inline-code backticks) so Feishu CardKit 2.0
+            // group search indexes the session UUID directly.
+            sessionZh = `会话 ID：${sessionId}`;
+            sessionEn = `Session ID: ${sessionId}`;
         }
     }
     return { primaryZh, primaryEn, detailZh, detailEn, sessionZh, sessionEn };
