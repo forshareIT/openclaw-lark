@@ -274,7 +274,9 @@ async function handleReactionEvent(ctx: any, data: any, action: any = 'created')
     }
     // Optional phase-two feedback signal. Known reactions on a persisted
     // answer turn are consumed as telemetry and must not spawn another AI
-    // turn. Unknown messages/reactions retain the existing behavior.
+    // turn. When footer feedback is enabled, thumbs-up / feedback reactions
+    // are also owned by the feedback layer and suppressed instead of spawning
+    // synthetic AI turns (even on legacy, running, or unregistered cards).
     const feedbackReaction = (0, feedback_handler_1.handleFeedbackReaction)(event, ctx.cfg, accountId, action);
     if (feedbackReaction?.handled) {
       log(`feishu[${accountId}]: reaction on ${msgId} recorded as answer feedback`);
@@ -285,6 +287,16 @@ async function handleReactionEvent(ctx: any, data: any, action: any = 'created')
     if (action === 'deleted') {
       log(`feishu[${accountId}]: deleted reaction on ${msgId} was not an answer feedback signal`);
       return;
+    }
+    if (feedbackReaction?.feedbackOwned) {
+      const account = (0, accounts_1.getLarkAccount)(ctx.cfg, accountId);
+      const reactionMode = account.config?.reactionNotifications ?? 'own';
+      if (reactionMode !== 'all') {
+        log(
+          `feishu[${accountId}]: suppressing AI turn for feedback-owned reaction ${emojiType} on ${msgId} (reason=${feedbackReaction.reason ?? 'feedback_owned'})`,
+        );
+        return;
+      }
     }
     // ---- Pre-resolve real chatId before enqueuing ----
     // The API call (3s timeout) runs outside the queue so it doesn't

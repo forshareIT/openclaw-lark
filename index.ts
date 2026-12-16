@@ -15,13 +15,20 @@ import {
   evaluateFeishuMessageSending,
   evaluateFeishuReplyPayloadSending,
 } from './src/messaging/outbound/outbound';
-import { markGatewayStopping } from './src/card/restart-card-recovery';
+import {
+  finalizeRestartRecoveryFailure,
+  markGatewayStopping,
+  observeRestartRecoveryRunStarted,
+  observeRestartRecoveryToolEvent,
+} from './src/card/restart-card-recovery';
 import {
   clearBackgroundTaskCardTimers,
   maybeDeliverBackgroundYieldAcknowledgment,
   noteRunStarted,
   observeBackgroundContinuationToolResult,
   observeBackgroundContinuationToolStart,
+  observeBackgroundRunLlmMetrics,
+  observeBackgroundRunUsageEvent,
   recordSessionKeyIdentity,
   scheduleBackgroundTaskCardIdleFinalize,
 } from './src/card/background-task-card';
@@ -233,20 +240,37 @@ const plugin = {
       description: 'Route publishable commentary and exact tool lifecycle events to the active Feishu card',
       streams: ['item', 'tool', 'plan', 'lifecycle', 'codex_app_server.usage'],
       handle: (event: unknown) => {
+        observeBackgroundRunUsageEvent(event as any);
         routeAgentEventToActiveController(event);
       },
     });
     // Cache only run-bound scalar metadata, never prompts or assistant bodies.
     (api as any).on('llm_input', (event: any, ctx: any) => {
+      const sessionKey = ctx?.sessionKey ?? event?.sessionKey;
+      const runId = event?.runId ?? ctx?.runId;
+      const sessionId = event?.sessionId ?? ctx?.sessionId;
       noteRunStarted({
-        sessionKey: ctx?.sessionKey ?? event?.sessionKey,
-        runId: event?.runId ?? ctx?.runId,
-        sessionId: event?.sessionId ?? ctx?.sessionId,
+        sessionKey,
+        runId,
+        sessionId,
+        agentId: ctx?.agentId,
       });
-      routeLlmMetricsToActiveController('input', event, ctx);
+      observeBackgroundRunLlmMetrics('input', event, ctx);
+      const handled = routeLlmMetricsToActiveController('input', event, ctx);
+      if (!handled && sessionKey) {
+        const active = resolveActiveController({ runId, sessionKey, channelId: 'feishu' });
+        if (!active) {
+          const fallbackCfg = LarkClient.globalConfig;
+          const resolvedCfg = fallbackCfg ? getResolvedConfig(fallbackCfg) : null;
+          void observeRestartRecoveryRunStarted({ sessionKey, runId, sessionId, cfg: resolvedCfg }).catch((err) => {
+            log.warn(`restart recovery run-start card update failed: ${String(err)}`);
+          });
+        }
+      }
     });
     (api as any).on('llm_output', (event: any, ctx: any) => {
       recordSessionKeyIdentity(ctx?.sessionKey ?? event?.sessionKey, event?.sessionId ?? ctx?.sessionId);
+      observeBackgroundRunLlmMetrics('output', event, ctx);
       routeLlmMetricsToActiveController('output', event, ctx);
     });
     // Strictly synchronous read-only observer: captures non-commentary pre-tool
@@ -291,18 +315,49 @@ const plugin = {
         }
         return;
       }
-      await routeAgentEndToActiveController({
+      const handledError = await routeAgentEndToActiveController({
         runId,
         sessionKey,
         error: event.error,
         trigger: ctx?.trigger,
         silentExpected: ctx?.silentExpected,
       });
+      if (!handledError && sessionKey) {
+        const fallbackCfg = LarkClient.globalConfig;
+        const resolvedCfg = fallbackCfg ? getResolvedConfig(fallbackCfg) : null;
+        await finalizeRestartRecoveryFailure({
+          sessionKey,
+          runId,
+          error: event.error,
+          cfg: resolvedCfg,
+        }).catch((err) => {
+          log.warn(`restart recovery failure finalization failed: ${String(err)}`);
+        });
+      }
     });
 
     api.on('before_tool_call', (event, ctx) => {
       observeBackgroundContinuationToolStart(event as any, ctx as any);
-      routeToolHookToActiveController('start', event, ctx);
+      const handledToolStart = routeToolHookToActiveController('start', event, ctx);
+      if (!handledToolStart && ctx.sessionKey) {
+        const active = resolveActiveController({
+          runId: (event as any).runId ?? (ctx as any).runId,
+          sessionKey: ctx.sessionKey,
+          channelId: 'feishu',
+        });
+        if (!active) {
+          const fallbackCfg = LarkClient.globalConfig;
+          const resolvedCfg = fallbackCfg ? getResolvedConfig(fallbackCfg) : null;
+          void observeRestartRecoveryToolEvent({
+            phase: 'start',
+            sessionKey: ctx.sessionKey,
+            toolName: event.toolName,
+            cfg: resolvedCfg,
+          }).catch((err) => {
+            log.warn(`restart recovery tool-start card update failed: ${String(err)}`);
+          });
+        }
+      }
       if (!event.toolName.startsWith('feishu_')) return;
       const paramsPreview = sanitizeParamsForLog(event.params);
       log.info(`tool call: ${event.toolName} session=${ctx.sessionKey ?? '-'} params=${paramsPreview}`);
@@ -310,7 +365,28 @@ const plugin = {
 
     api.on('after_tool_call', (event, ctx) => {
       observeBackgroundContinuationToolResult(event as any, ctx as any);
-      routeToolHookToActiveController('result', event, ctx);
+      const handledToolEnd = routeToolHookToActiveController('result', event, ctx);
+      if (!handledToolEnd && ctx.sessionKey) {
+        const active = resolveActiveController({
+          runId: (event as any).runId ?? (ctx as any).runId,
+          sessionKey: ctx.sessionKey,
+          channelId: 'feishu',
+        });
+        if (!active) {
+          const fallbackCfg = LarkClient.globalConfig;
+          const resolvedCfg = fallbackCfg ? getResolvedConfig(fallbackCfg) : null;
+          void observeRestartRecoveryToolEvent({
+            phase: 'result',
+            sessionKey: ctx.sessionKey,
+            toolName: event.toolName,
+            durationMs: event.durationMs,
+            error: event.error,
+            cfg: resolvedCfg,
+          }).catch((err) => {
+            log.warn(`restart recovery tool-result card update failed: ${String(err)}`);
+          });
+        }
+      }
       if ((event.toolName === 'sessions_yield' || event.toolName === 'dispatch_action') && !event.error) {
         const active = resolveActiveController({
           runId: (event as any).runId ?? (ctx as any).runId,

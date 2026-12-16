@@ -163,7 +163,7 @@ function compactNumber(value) {
     return `${Math.round(value)}`;
 }
 function formatFooterRuntimeSegments(params) {
-    const { footer, metrics, elapsedMs, isError, isAborted, isIncomplete, isBackgroundPending } = params;
+    const { footer, metrics, elapsedMs, isError, isAborted, isIncomplete, isBackgroundPending, isRestartInterrupted, isRestartResuming } = params;
     const primaryZh = [];
     const primaryEn = [];
     const detailZh = [];
@@ -179,6 +179,14 @@ function formatFooterRuntimeSegments(params) {
         else if (isError) {
             primaryZh.push('出错');
             primaryEn.push('Error');
+        }
+        else if (isRestartResuming) {
+            primaryZh.push('重启恢复排查中');
+            primaryEn.push('Resuming after restart');
+        }
+        else if (isRestartInterrupted) {
+            primaryZh.push('服务重启中（待自动恢复）');
+            primaryEn.push('Restarting (auto-resume queued)');
         }
         else if (isAborted) {
             primaryZh.push('已停止');
@@ -307,6 +315,8 @@ function buildCardContent(state, data = {}) {
                 isError: data.isError,
                 isIncomplete: data.isIncomplete,
                 isBackgroundPending: data.isBackgroundPending,
+                isRestartInterrupted: data.isRestartInterrupted,
+                isRestartResuming: data.isRestartResuming,
                 reasoningText: data.reasoningText,
                 reasoningElapsedMs: data.reasoningElapsedMs,
                 toolUseSteps: data.toolUseSteps,
@@ -377,7 +387,7 @@ function buildStreamingCard(partialText, params = {}) {
     };
 }
 function buildCompleteCard(params) {
-    const { text, progressText, elapsedMs, isError, isIncomplete, isBackgroundPending, reasoningText, reasoningElapsedMs, toolUseSteps, toolUseTitleSuffix, toolUseElapsedMs, showToolUse = true, isAborted, footer, footerMetrics, feedback, disableCharts = false, } = params;
+    const { text, progressText, elapsedMs, isError, isIncomplete, isBackgroundPending, isRestartInterrupted, isRestartResuming, reasoningText, reasoningElapsedMs, toolUseSteps, toolUseTitleSuffix, toolUseElapsedMs, showToolUse = true, isAborted, footer, footerMetrics, feedback, disableCharts = false, } = params;
     const elements = [];
     if (showToolUse) {
         elements.push(buildToolUsePanel({
@@ -473,6 +483,8 @@ function buildCompleteCard(params) {
         isError,
         isIncomplete,
         isBackgroundPending,
+        isRestartInterrupted,
+        isRestartResuming,
         isAborted,
     });
     const footerZhLines = [];

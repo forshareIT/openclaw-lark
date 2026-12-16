@@ -11,9 +11,11 @@
  * parameters and delegates to standalone sending functions.
  */
 
+import * as crypto from 'node:crypto';
 import type { ClawdbotConfig } from '../../core/sdk-compat';
 import type { ChannelOutboundAdapter } from 'openclaw/plugin-sdk/channel-send-result';
 import { LarkClient } from '../../core/lark-client';
+import { getLarkAccount } from '../../core/accounts';
 import { larkLogger } from '../../core/lark-logger';
 import { parseFeishuRouteTarget } from '../../core/targets';
 import {
@@ -24,21 +26,28 @@ import {
 } from '../../core/feishu-message-id';
 import { resolveActiveController } from '../../card/streaming-card-controller';
 import { buildCardContent, toCardKit2 } from '../../card/builder';
+import { cardHasChartElements } from '../../card/chart-elements';
 import { updateCardKitCard } from '../../card/cardkit';
 import { sanitizeTextSegmentsForCard } from '../../card/card-error';
+import { resolveFooterConfig } from '../../core/footer-config';
 import { optimizeMarkdownStyle } from '../../card/markdown-style';
 import { updateCardFeishu } from './send';
 import {
   consumeRestartRecoveryCard,
   findRestartRecoveryCard,
+  getRestartRecoveryProgressSummary,
   peekOutboundSessionRouteHint,
   recordOutboundSessionRouteHint,
+  withRestartRecoveryLock,
 } from '../../card/restart-card-recovery';
 import {
   deliverBackgroundTaskCard,
   markRunBackgroundContinuation,
+  resolveBackgroundFeedbackConfig,
+  resolveBackgroundFooterMetrics,
   resolveSessionIdForKey,
 } from '../../card/background-task-card';
+import { finalizeFeedbackTurn, registerFeedbackTurn } from '../../feedback/store';
 import { isCommentTarget } from '../../core/comment-target';
 import { isSyntheticTarget } from '../../core/synthetic-target';
 import type { FeishuSendResult } from '../types';
@@ -673,6 +682,29 @@ export function evaluateFeishuMessageSending(
   return undefined;
 }
 
+function tryGetLarkRuntime(): Record<string, any> | undefined {
+  try {
+    return LarkClient.runtime as unknown as Record<string, any>;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractAgentIdFromSessionKey(sessionKey?: string | null): string | undefined {
+  const match = /^agent:([^:]+):/i.exec((sessionKey ?? '').trim());
+  return match?.[1]?.trim() || undefined;
+}
+
+const FEEDBACK_TURN_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function resolveValidFeedbackTurnId(candidate?: string | null): string {
+  const clean = candidate?.trim();
+  if (clean && FEEDBACK_TURN_UUID_RE.test(clean)) {
+    return clean.toLowerCase();
+  }
+  return crypto.randomUUID();
+}
+
 async function tryDeliverToRestartRecoveryCard(params: {
   cfg: ClawdbotConfig;
   to: string;
@@ -680,64 +712,239 @@ async function tryDeliverToRestartRecoveryCard(params: {
   accountId?: string;
   threadId?: string;
   sessionKey?: string;
+  runId?: string;
+  sessionId?: string;
 }): Promise<FeishuSendResult | undefined> {
   const bareChatId = stripFeishuTargetPrefix(params.to);
   if (!bareChatId || !params.text.trim()) return undefined;
-  const rec = findRestartRecoveryCard({
+  const initialRec = findRestartRecoveryCard({
     sessionKey: params.sessionKey,
     accountId: params.accountId,
     chatId: bareChatId,
     threadId: params.threadId,
   });
-  if (!rec) return undefined;
+  if (!initialRec) return undefined;
 
-  const styledText = optimizeMarkdownStyle(params.text, 1);
-  const [safeText] = sanitizeTextSegmentsForCard([styledText]);
-  const card = buildCardContent('complete', {
-    text: safeText || styledText,
-    elapsedMs: Math.max(0, Date.now() - rec.createdAt),
-    showToolUse: false,
-    isAborted: false,
-    footer: rec.resolvedFooter as any,
-    footerMetrics: rec.sessionId ? { sessionId: rec.sessionId } : undefined,
-  });
+  return withRestartRecoveryLock(initialRec, async () => {
+    // Re-read inside the lock so we pick up any sequence/sessionId updates from in-flight recovery progress refreshes.
+    const rec = findRestartRecoveryCard({
+      sessionKey: params.sessionKey ?? initialRec.sessionKey,
+      accountId: params.accountId ?? initialRec.accountId,
+      chatId: bareChatId,
+      threadId: params.threadId ?? initialRec.threadId,
+    });
+    if (!rec) return undefined;
 
-  try {
-    if (rec.cardId) {
-      const nextSeq = (Number.isSafeInteger(rec.sequence) ? rec.sequence : 1) + 1;
-      await updateCardKitCard({
-        cfg: params.cfg,
-        cardId: rec.cardId,
-        card: toCardKit2(card),
-        sequence: nextSeq,
-        accountId: params.accountId ?? rec.accountId,
-      });
-      consumeRestartRecoveryCard(rec);
-      log.info(
-        `updated restart-interrupted CardKit card in place (cardId=${rec.cardId}, seq=${nextSeq}, chat=${rec.chatId}, thread=${rec.threadId ?? '-'})`,
-      );
-      return { messageId: rec.cardMessageId ?? rec.cardId, chatId: rec.chatId };
-    }
-    if (rec.cardMessageId) {
-      await updateCardFeishu({
-        cfg: params.cfg,
-        messageId: rec.cardMessageId,
-        card,
-        accountId: params.accountId ?? rec.accountId,
-      });
-      consumeRestartRecoveryCard(rec);
-      log.info(
-        `updated restart-interrupted IM card in place (messageId=${rec.cardMessageId}, chat=${rec.chatId}, thread=${rec.threadId ?? '-'})`,
-      );
-      return { messageId: rec.cardMessageId, chatId: rec.chatId };
-    }
-  } catch (err) {
-    consumeRestartRecoveryCard(rec);
-    log.warn(
-      `failed to update restart-interrupted card in place (cardId=${rec.cardId ?? '-'}, messageId=${rec.cardMessageId ?? '-'}); falling back to in-thread reply: ${String(err)}`,
+    const now = Date.now();
+    const effectiveAccountId = params.accountId ?? rec.accountId;
+    const styledText = optimizeMarkdownStyle(params.text, 1);
+    const [safeText] = sanitizeTextSegmentsForCard([styledText]);
+    const finalBodyText = safeText || styledText;
+
+    const account = getLarkAccount(params.cfg, effectiveAccountId);
+    const resolvedFooter = resolveFooterConfig(
+      (rec.resolvedFooter as Record<string, unknown> | undefined) ?? account.config?.footer,
     );
-  }
-  return undefined;
+    const effectiveSessionId =
+      params.sessionId?.trim() || rec.sessionId || resolveSessionIdForKey(rec.sessionKey);
+    const effectiveRunId = params.runId?.trim() || rec.resumedRunId;
+
+    const footerMetrics =
+      (await resolveBackgroundFooterMetrics({
+        cfg: params.cfg,
+        sessionKey: rec.sessionKey,
+        runId: effectiveRunId,
+        sessionId: effectiveSessionId,
+        resolvedFooter,
+      })) ?? (effectiveSessionId ? { sessionId: effectiveSessionId } : undefined);
+
+    const progressText = getRestartRecoveryProgressSummary(rec);
+    const nextSeq = (Number.isSafeInteger(rec.sequence) ? rec.sequence : 1) + 1;
+
+    let feedbackOpt: { turnId: string; portal?: unknown } | undefined;
+    let feedbackPersistBase:
+      | {
+          turnId: string;
+          accountId: string;
+          agentId?: string;
+          sessionKey: string;
+          sessionId?: string;
+          runId?: string;
+          chatId: string;
+          answerMessageId: string;
+          answerText: string;
+          completedAtMs: number;
+          feedbackConfig: ReturnType<typeof resolveBackgroundFeedbackConfig>['config'];
+          runtime: Record<string, any> | undefined;
+        }
+      | undefined;
+    const feedbackInfo = resolveBackgroundFeedbackConfig(params.cfg, effectiveAccountId);
+    if (feedbackInfo.enabled && rec.cardMessageId) {
+      const savedFb = rec.feedback;
+      const turnId = resolveValidFeedbackTurnId(savedFb?.turnId);
+      const scope = parseFeishuSessionScope(rec.sessionKey);
+      const chatType =
+        savedFb?.chatType ?? (scope?.kind === 'direct' ? 'p2p' : scope?.kind === 'group' ? 'group' : undefined);
+      const promptMessageId =
+        savedFb?.sourceMessageId ||
+        rec.replyToMessageId ||
+        (effectiveRunId ? `restart:${effectiveRunId}` : `restart:${turnId}`);
+      const fbAccountId = savedFb?.accountId || feedbackInfo.accountId;
+      const fbAgentId = savedFb?.agentId || extractAgentIdFromSessionKey(savedFb?.sessionKey || rec.sessionKey);
+      const fbSessionKey = savedFb?.sessionKey || rec.sessionKey;
+      const fbSessionId = footerMetrics?.sessionId ?? effectiveSessionId;
+      const fbChatId = savedFb?.chatId || rec.chatId;
+      const runtime = tryGetLarkRuntime();
+      try {
+        const registered = registerFeedbackTurn({
+          cfg: params.cfg,
+          feedbackConfig: feedbackInfo.config,
+          runtime,
+          turnId,
+          channel: 'feishu',
+          accountId: fbAccountId,
+          agentId: fbAgentId,
+          sessionKey: fbSessionKey,
+          sessionId: fbSessionId,
+          runId: effectiveRunId,
+          chatId: fbChatId,
+          threadId: savedFb?.threadId ?? rec.threadId,
+          promptMessageId,
+          requesterOpenId: savedFb?.requesterId,
+          chatType,
+          promptText: savedFb?.sourceText || '[服务重启自动恢复]',
+          eligibleSkills: savedFb?.eligibleSkills,
+          status: 'active',
+          startedAtMs: savedFb?.startedAt ?? rec.createdAt,
+        });
+        if (registered) {
+          feedbackPersistBase = {
+            turnId,
+            accountId: fbAccountId,
+            agentId: fbAgentId,
+            sessionKey: fbSessionKey,
+            sessionId: fbSessionId,
+            runId: effectiveRunId,
+            chatId: fbChatId,
+            answerMessageId: rec.cardMessageId,
+            answerText: finalBodyText,
+            completedAtMs: now,
+            feedbackConfig: feedbackInfo.config,
+            runtime,
+          };
+          finalizeFeedbackTurn({
+            cfg: params.cfg,
+            feedbackConfig: feedbackInfo.config,
+            runtime,
+            turnId,
+            accountId: fbAccountId,
+            agentId: fbAgentId,
+            sessionKey: fbSessionKey,
+            sessionId: fbSessionId,
+            runId: effectiveRunId,
+            chatId: fbChatId,
+            answerMessageId: rec.cardMessageId,
+            answerText: finalBodyText,
+            status: 'completed',
+            completedAtMs: now,
+            cardSequence: rec.cardId ? nextSeq : 0,
+          });
+          feedbackOpt = { turnId, portal: feedbackInfo.config.portal };
+        }
+      } catch (fbErr) {
+        log.warn(`failed to persist restart recovery feedback turn: ${String(fbErr)}`);
+      }
+    }
+
+    const completeCardData = {
+      text: finalBodyText,
+      progressText,
+      elapsedMs: Math.max(0, now - rec.createdAt),
+      showToolUse: false,
+      isAborted: false,
+      footer: resolvedFooter as any,
+      footerMetrics,
+      feedback: feedbackOpt,
+      disableCharts: !rec.cardId,
+    };
+    const card = buildCardContent('complete', completeCardData);
+
+    try {
+      if (rec.cardId) {
+        let finalSeq = nextSeq;
+        try {
+          await updateCardKitCard({
+            cfg: params.cfg,
+            cardId: rec.cardId,
+            card: toCardKit2(card),
+            sequence: nextSeq,
+            accountId: effectiveAccountId,
+          });
+        } catch (chartErr) {
+          if (!cardHasChartElements(card)) throw chartErr;
+          log.warn(
+            `restart recovery card update with charts failed; retrying without charts (cardId=${rec.cardId}): ${String(chartErr)}`,
+          );
+          finalSeq = nextSeq + 1;
+          const fallbackCard = buildCardContent('complete', { ...completeCardData, disableCharts: true });
+          await updateCardKitCard({
+            cfg: params.cfg,
+            cardId: rec.cardId,
+            card: toCardKit2(fallbackCard),
+            sequence: finalSeq,
+            accountId: effectiveAccountId,
+          });
+          if (feedbackPersistBase) {
+            try {
+              finalizeFeedbackTurn({
+                cfg: params.cfg,
+                feedbackConfig: feedbackPersistBase.feedbackConfig,
+                runtime: feedbackPersistBase.runtime,
+                turnId: feedbackPersistBase.turnId,
+                accountId: feedbackPersistBase.accountId,
+                agentId: feedbackPersistBase.agentId,
+                sessionKey: feedbackPersistBase.sessionKey,
+                sessionId: feedbackPersistBase.sessionId,
+                runId: feedbackPersistBase.runId,
+                chatId: feedbackPersistBase.chatId,
+                answerMessageId: feedbackPersistBase.answerMessageId,
+                answerText: feedbackPersistBase.answerText,
+                status: 'completed',
+                completedAtMs: feedbackPersistBase.completedAtMs,
+                cardSequence: finalSeq,
+              });
+            } catch (fbSyncErr) {
+              log.warn(`failed to sync fallback cardSequence for restart recovery feedback: ${String(fbSyncErr)}`);
+            }
+          }
+        }
+        consumeRestartRecoveryCard(rec);
+        log.info(
+          `updated restart-interrupted CardKit card in place (cardId=${rec.cardId}, seq=${finalSeq}, chat=${rec.chatId}, thread=${rec.threadId ?? '-'}, hasFeedback=${Boolean(feedbackOpt)}, hasMetrics=${Boolean(footerMetrics?.model)})`,
+        );
+        return { messageId: rec.cardMessageId ?? rec.cardId, chatId: rec.chatId };
+      }
+      if (rec.cardMessageId) {
+        await updateCardFeishu({
+          cfg: params.cfg,
+          messageId: rec.cardMessageId,
+          card,
+          accountId: effectiveAccountId,
+        });
+        consumeRestartRecoveryCard(rec);
+        log.info(
+          `updated restart-interrupted IM card in place (messageId=${rec.cardMessageId}, chat=${rec.chatId}, thread=${rec.threadId ?? '-'})`,
+        );
+        return { messageId: rec.cardMessageId, chatId: rec.chatId };
+      }
+    } catch (err) {
+      consumeRestartRecoveryCard(rec);
+      log.warn(
+        `failed to update restart-interrupted card in place (cardId=${rec.cardId ?? '-'}, messageId=${rec.cardMessageId ?? '-'}); falling back to in-thread reply: ${String(err)}`,
+      );
+    }
+    return undefined;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -805,6 +1012,8 @@ export const feishuOutbound: ChannelOutboundAdapter = {
       accountId: ctx.accountId,
       threadId: ctx.threadId,
       sessionKey: routeHint?.sessionKey,
+      runId: routeHint?.runId,
+      sessionId: routeHint?.sessionId,
     });
     if (recovered) {
       return { channel: 'feishu', ...recovered };
@@ -987,6 +1196,8 @@ export const feishuOutbound: ChannelOutboundAdapter = {
         accountId: ctx.accountId,
         threadId: ctx.threadId,
         sessionKey: routeHint?.sessionKey,
+        runId: routeHint?.runId,
+        sessionId: routeHint?.sessionId,
       });
       if (recovered) {
         return { channel: 'feishu', ...recovered };

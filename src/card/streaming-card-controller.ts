@@ -2875,11 +2875,13 @@ class StreamingCardController {
             const effectiveCardId = this.cardKit.cardKitCardId ?? this.cardKit.originalCardKitCardId;
             const elapsedMs = Date.now() - this.dispatchStartTime;
             const abortToolUseDisplay = this.computeToolUseDisplay();
-            const fallbackAbortText = isRestartShutdown
-                ? '服务正在重启更新，本次排查已中断并自动排队恢复，完成后将直接更新本卡片。'
-                : 'Aborted.';
+            const restartNotice = restart_card_recovery_1.RESTART_INTERRUPTED_NOTICE;
+            const trimmedAccumulated = this.text.accumulatedText.trim();
+            const abortBodyText = isRestartShutdown
+                ? (trimmedAccumulated ? `${trimmedAccumulated}\n\n---\n${restartNotice}` : restartNotice)
+                : (this.text.accumulatedText || 'Aborted.');
             const terminalContent = prepareTerminalCardContent({
-                text: this.text.accumulatedText || fallbackAbortText,
+                text: abortBodyText,
                 reasoningText: this.reasoning.accumulatedReasoningText || undefined,
             }, this.imageResolver);
             const footerMetrics = this.needsFooterMetrics() ? await this.getFooterSessionMetrics() : undefined;
@@ -2894,6 +2896,7 @@ class StreamingCardController {
                     toolUseElapsedMs: this.visibleToolUseElapsedMs,
                     showToolUse: this.shouldDisplayToolUse,
                     elapsedMs,
+                    isRestartInterrupted: isRestartShutdown,
                     isAborted: true,
                     footer: this.deps.resolvedFooter,
                     footerMetrics,
@@ -2913,6 +2916,7 @@ class StreamingCardController {
                     toolUseElapsedMs: this.visibleToolUseElapsedMs,
                     showToolUse: this.shouldDisplayToolUse,
                     elapsedMs,
+                    isRestartInterrupted: isRestartShutdown,
                     isAborted: true,
                     footer: this.deps.resolvedFooter,
                     footerMetrics,
@@ -2929,6 +2933,7 @@ class StreamingCardController {
                 });
             }
             if (isRestartShutdown && (effectiveCardId || this.cardKit.cardMessageId)) {
+                const fb = this.deps.feedback;
                 (0, restart_card_recovery_1.saveRestartRecoveryCard)({
                     sessionKey: this.deps.sessionKey,
                     accountId: this.deps.accountId,
@@ -2943,6 +2948,22 @@ class StreamingCardController {
                     sessionId: this.agentSessionId ?? undefined,
                     createdAt: this.dispatchStartTime,
                     abortedAt: Date.now(),
+                    preAbortText: trimmedAccumulated ? trimmedAccumulated.slice(0, 2000) : undefined,
+                    preAbortProgressText: this.terminalProgressText?.trim() ? this.terminalProgressText.trim().slice(0, 2000) : undefined,
+                    feedback: fb ? {
+                        turnId: fb.turnId,
+                        accountId: fb.accountId,
+                        agentId: fb.agentId,
+                        sessionKey: fb.sessionKey,
+                        chatId: fb.chatId,
+                        threadId: fb.threadId,
+                        sourceMessageId: fb.sourceMessageId,
+                        requesterId: fb.requesterId,
+                        chatType: fb.chatType,
+                        sourceText: fb.sourceText,
+                        eligibleSkills: fb.eligibleSkills,
+                        startedAt: fb.startedAt,
+                    } : undefined,
                 });
             }
         }

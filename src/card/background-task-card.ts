@@ -15,10 +15,17 @@
  * completed vs attention status, and preserves the exact OpenClaw session ID.
  */
 
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import type { ClawdbotConfig } from '../core/sdk-compat';
+import { readSessionEntryAsync, tryResolveDefaultAgentId } from '../core/sdk-compat';
+import { getLarkAccount } from '../core/accounts';
+import { resolveFooterConfig } from '../core/footer-config';
+import { LarkClient } from '../core/lark-client';
 import { larkLogger } from '../core/lark-logger';
+import type { FeishuFooterConfig } from '../core/types';
 import {
   isValidFeishuMessageId,
   parseFeishuSessionScope,
@@ -26,11 +33,21 @@ import {
 } from '../core/feishu-message-id';
 import type { FeishuSendResult } from '../messaging/types';
 import { sendCardByCardIdLark } from '../messaging/outbound/deliver';
+import { formatFooterRuntimeSegments } from './builder';
 import { createCardEntity, updateCardKitCard } from './cardkit';
 import { sanitizeTextSegmentsForCard } from './card-error';
 import { buildMarkdownAndChartElements, stripVChartFencesForSummary } from './chart-elements';
 import { optimizeMarkdownStyle } from './markdown-style';
+import { withFooterModelDisplay } from './model-display';
 import { redactInlineSecrets, truncateText } from './reasoning-utils';
+import { buildFeedbackElements } from '../feedback/card';
+import {
+  finalizeFeedbackTurn,
+  getFeedbackStore,
+  registerFeedbackTurn,
+  resolveFeedbackConfig,
+  type ResolvedFeedbackConfig,
+} from '../feedback/store';
 
 const log = larkLogger('card/background-task');
 
@@ -54,6 +71,7 @@ export interface BackgroundTaskCardRecord {
   sessionKey: string;
   accountId: string;
   chatId: string;
+  cardChatId?: string;
   threadId?: string;
   replyToMessageId?: string;
   replyInThread: boolean;
@@ -66,6 +84,37 @@ export interface BackgroundTaskCardRecord {
   createdAt: number;
   updatedAt: number;
   entries: BackgroundTaskStageEntry[];
+}
+
+export interface BackgroundTaskCardFeedbackOptions {
+  turnId: string;
+  selected?: unknown;
+  portal?: { enabled?: boolean; [key: string]: unknown };
+}
+
+export interface BackgroundRunFooterMetrics {
+  sessionId?: string;
+  model?: string;
+  modelDisplay?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  promptTokens?: number;
+  totalTokens?: number;
+  totalTokensFresh?: boolean;
+  contextTokens?: number;
+  usageScope?: string;
+}
+
+interface BackgroundRunMetricsEntry {
+  runId?: string;
+  agentId?: string;
+  sessionId?: string;
+  startedAt: number;
+  runFooterMetrics?: BackgroundRunFooterMetrics;
+  nativeFooterMetrics?: BackgroundRunFooterMetrics;
+  updatedAt: number;
 }
 
 interface SessionIdentityEntry {
@@ -86,6 +135,7 @@ export interface RunBackgroundContinuationInfo {
 
 interface RunContinuationState {
   runId?: string;
+  startedAt: number;
   yielded: boolean;
   spawnedSubagent: boolean;
   bgExecRequested: boolean;
@@ -99,6 +149,8 @@ interface RunContinuationState {
 
 const sessionIdentities = new Map<string, SessionIdentityEntry>();
 const runContinuations = new Map<string, RunContinuationState>();
+const runMetricsBySession = new Map<string, BackgroundRunMetricsEntry>();
+const runMetricsByRunId = new Map<string, BackgroundRunMetricsEntry>();
 const inFlightQueues = new Map<string, Promise<unknown>>();
 const accountCfgCache = new Map<string, ClawdbotConfig>();
 const idleFinalizeTimers = new Map<string, NodeJS.Timeout>();
@@ -114,6 +166,8 @@ export function _resetBackgroundTaskCardForTesting(
   idleFinalizeDelayMsOverride = options?.idleFinalizeDelayMs;
   sessionIdentities.clear();
   runContinuations.clear();
+  runMetricsBySession.clear();
+  runMetricsByRunId.clear();
   inFlightQueues.clear();
   accountCfgCache.clear();
   clearBackgroundTaskCardTimers();
@@ -192,6 +246,7 @@ export function resolveSessionIdForKey(sessionKey: string | null | undefined): s
 function createEmptyRunContinuationState(runId?: string, now = Date.now()): RunContinuationState {
   return {
     runId,
+    startedAt: now,
     yielded: false,
     spawnedSubagent: false,
     bgExecRequested: false,
@@ -223,10 +278,68 @@ function getOrCreateRunContinuationState(sessionKey: string, runId?: string | nu
   return created;
 }
 
+function pruneRunMetricsCache(now = Date.now()): void {
+  for (const [key, entry] of runMetricsBySession.entries()) {
+    if (now - entry.updatedAt > RUN_CONTINUATION_TTL_MS || runMetricsBySession.size > MAX_TRACKER_ENTRIES) {
+      runMetricsBySession.delete(key);
+    }
+  }
+  for (const [key, entry] of runMetricsByRunId.entries()) {
+    if (now - entry.updatedAt > RUN_CONTINUATION_TTL_MS || runMetricsByRunId.size > MAX_TRACKER_ENTRIES) {
+      runMetricsByRunId.delete(key);
+    }
+  }
+}
+
+function getOrCreateRunMetricsEntry(params: {
+  sessionKey?: string | null;
+  runId?: string | null;
+  agentId?: string | null;
+  sessionId?: string | null;
+  now?: number;
+}): BackgroundRunMetricsEntry | undefined {
+  const now = params.now ?? Date.now();
+  const sk = normalizeKey(params.sessionKey);
+  const cleanRunId = params.runId?.trim() || undefined;
+  if (!sk && !cleanRunId) return undefined;
+
+  let entry = (cleanRunId ? runMetricsByRunId.get(cleanRunId) : undefined) ?? (sk ? runMetricsBySession.get(sk) : undefined);
+  if (entry && now - entry.updatedAt > RUN_CONTINUATION_TTL_MS) {
+    entry = undefined;
+  }
+  if (entry && cleanRunId && entry.runId && entry.runId !== cleanRunId) {
+    entry = undefined;
+  }
+  if (!entry) {
+    entry = {
+      runId: cleanRunId,
+      agentId: params.agentId?.trim() || undefined,
+      sessionId: cleanSessionId(params.sessionId),
+      startedAt: now,
+      updatedAt: now,
+    };
+  } else {
+    if (cleanRunId && !entry.runId) entry.runId = cleanRunId;
+    if (params.agentId?.trim()) entry.agentId = params.agentId.trim();
+    const sid = cleanSessionId(params.sessionId);
+    if (sid) entry.sessionId = sid;
+    entry.updatedAt = now;
+  }
+
+  if (sk) runMetricsBySession.set(sk, entry);
+  if (cleanRunId) runMetricsByRunId.set(cleanRunId, entry);
+  if (runMetricsBySession.size > MAX_TRACKER_ENTRIES || runMetricsByRunId.size > MAX_TRACKER_ENTRIES) {
+    pruneRunMetricsCache(now);
+  }
+  return entry;
+}
+
 export function noteRunStarted(params: {
   sessionKey?: string | null;
   runId?: string | null;
   sessionId?: string | null;
+  agentId?: string | null;
+  startedAt?: number;
 }): void {
   const sk = normalizeKey(params.sessionKey);
   if (!sk) return;
@@ -235,7 +348,441 @@ export function noteRunStarted(params: {
   }
   const cleanRunId = params.runId?.trim() || undefined;
   if (cleanRunId) {
-    getOrCreateRunContinuationState(sk, cleanRunId);
+    const cont = getOrCreateRunContinuationState(sk, cleanRunId);
+    if (typeof params.startedAt === 'number' && Number.isFinite(params.startedAt) && params.startedAt < cont.startedAt) {
+      cont.startedAt = params.startedAt;
+    }
+  }
+  const entry = getOrCreateRunMetricsEntry({
+    sessionKey: sk,
+    runId: cleanRunId,
+    agentId: params.agentId,
+    sessionId: params.sessionId,
+    now: typeof params.startedAt === 'number' && Number.isFinite(params.startedAt) ? params.startedAt : Date.now(),
+  });
+  if (entry && typeof params.startedAt === 'number' && Number.isFinite(params.startedAt) && params.startedAt < entry.startedAt) {
+    entry.startedAt = params.startedAt;
+  }
+}
+
+/**
+ * Observe `llm_input` / `llm_output` scalar metadata so background/cron runs
+ * (which have no active StreamingCardController) still display accurate model,
+ * token, cache, and elapsed footer metrics on their terminal tracking card.
+ */
+export function observeBackgroundRunLlmMetrics(
+  phase: 'input' | 'output',
+  event: Record<string, unknown> | null | undefined,
+  ctx?: Record<string, unknown> | null,
+): void {
+  const sessionKey = (ctx?.sessionKey ?? event?.sessionKey) as string | undefined;
+  const runId = (event?.runId ?? ctx?.runId) as string | undefined;
+  const sessionId = cleanSessionId((event?.sessionId ?? ctx?.sessionId) as string | undefined);
+  const agentId = typeof ctx?.agentId === 'string' && ctx.agentId.trim() ? ctx.agentId.trim() : undefined;
+  const entry = getOrCreateRunMetricsEntry({ sessionKey, runId, agentId, sessionId });
+  if (!entry) return;
+  if (sessionKey && sessionId) {
+    recordSessionKeyIdentity(sessionKey, sessionId);
+  }
+
+  if (phase === 'input') {
+    entry.nativeFooterMetrics = undefined;
+  }
+
+  const metrics: BackgroundRunFooterMetrics = {
+    ...(sessionId ? { sessionId } : entry.sessionId ? { sessionId: entry.sessionId } : {}),
+  };
+  const rawModel = typeof event?.model === 'string' ? event.model.trim() : '';
+  const rawProvider = typeof event?.provider === 'string' ? event.provider.trim() : '';
+  if (rawModel) {
+    metrics.model = rawProvider && !rawModel.startsWith(`${rawProvider}/`) ? `${rawProvider}/${rawModel}` : rawModel;
+  } else if (entry.runFooterMetrics?.model) {
+    metrics.model = entry.runFooterMetrics.model;
+  }
+
+  if (phase === 'output') {
+    const usage = event?.usage && typeof event.usage === 'object' ? (event.usage as Record<string, unknown>) : undefined;
+    const fieldMap: Array<[keyof BackgroundRunFooterMetrics, string]> = [
+      ['inputTokens', 'input'],
+      ['outputTokens', 'output'],
+      ['cacheRead', 'cacheRead'],
+      ['cacheWrite', 'cacheWrite'],
+    ];
+    for (const [targetKey, sourceKey] of fieldMap) {
+      const value = usage?.[sourceKey];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+        (metrics as Record<string, unknown>)[targetKey] = value;
+      }
+    }
+  }
+
+  entry.runFooterMetrics = metrics;
+}
+
+/**
+ * Observe `codex_app_server.usage` last-request snapshots for background runs.
+ */
+export function observeBackgroundRunUsageEvent(event: Record<string, unknown> | null | undefined): void {
+  if (!event || event.stream !== 'codex_app_server.usage') return;
+  const data = event.data && typeof event.data === 'object' ? (event.data as Record<string, unknown>) : undefined;
+  if (!data || data.phase !== 'last_request') return;
+  const sessionId = cleanSessionId(data.sessionId as string | undefined);
+  if (!sessionId) return;
+  const required = ['promptTokens', 'inputTokens', 'cacheRead', 'outputTokens'] as const;
+  if (!required.every((k) => typeof data[k] === 'number' && Number.isSafeInteger(data[k]) && (data[k] as number) >= 0)) {
+    return;
+  }
+  if ((data.inputTokens as number) + (data.cacheRead as number) !== (data.promptTokens as number)) {
+    return;
+  }
+  const sessionKey = (event.sessionKey ?? data.sessionKey) as string | undefined;
+  const runId = (event.runId ?? data.runId) as string | undefined;
+  const agentId = typeof data.agentId === 'string' ? data.agentId : undefined;
+  const entry = getOrCreateRunMetricsEntry({ sessionKey, runId, agentId, sessionId });
+  if (!entry) return;
+  if (sessionKey) {
+    recordSessionKeyIdentity(sessionKey, sessionId);
+  }
+  entry.nativeFooterMetrics = {
+    sessionId,
+    model: typeof data.model === 'string' && data.model.trim() ? data.model.trim() : undefined,
+    inputTokens: data.inputTokens as number,
+    outputTokens: data.outputTokens as number,
+    cacheRead: data.cacheRead as number,
+    promptTokens: data.promptTokens as number,
+    usageScope: 'last_request',
+    ...(typeof data.contextTokens === 'number' && Number.isSafeInteger(data.contextTokens) && data.contextTokens > 0
+      ? { contextTokens: data.contextTokens }
+      : {}),
+  };
+}
+
+function lookupRunMetricsEntry(params: {
+  sessionKey?: string | null;
+  runId?: string | null;
+}): BackgroundRunMetricsEntry | undefined {
+  const now = Date.now();
+  const cleanRunId = params.runId?.trim() || undefined;
+  const sk = normalizeKey(params.sessionKey);
+  if (cleanRunId) {
+    const byRun = runMetricsByRunId.get(cleanRunId);
+    if (byRun && now - byRun.updatedAt <= RUN_CONTINUATION_TTL_MS) {
+      return byRun;
+    }
+  }
+  if (sk) {
+    const bySession = runMetricsBySession.get(sk);
+    if (bySession && now - bySession.updatedAt <= RUN_CONTINUATION_TTL_MS) {
+      if (!cleanRunId || !bySession.runId || bySession.runId === cleanRunId) {
+        return bySession;
+      }
+    }
+  }
+  return undefined;
+}
+
+function resolveRunStartedAt(params: { sessionKey?: string | null; runId?: string | null }): number | undefined {
+  const metricsEntry = lookupRunMetricsEntry(params);
+  if (metricsEntry?.startedAt) return metricsEntry.startedAt;
+  const sk = normalizeKey(params.sessionKey);
+  if (!sk) return undefined;
+  const cont = runContinuations.get(sk);
+  const cleanRunId = params.runId?.trim() || undefined;
+  if (
+    cont &&
+    Date.now() - cont.updatedAt <= RUN_CONTINUATION_TTL_MS &&
+    (!cleanRunId || !cont.runId || cont.runId === cleanRunId)
+  ) {
+    return cont.startedAt;
+  }
+  return undefined;
+}
+
+function extractAgentIdFromSessionKey(sessionKey?: string | null): string | undefined {
+  const match = /^agent:([^:]+):/i.exec((sessionKey ?? '').trim());
+  return match?.[1]?.trim() || undefined;
+}
+
+function tryGetLarkRuntime(): Record<string, any> | undefined {
+  try {
+    return LarkClient.runtime as unknown as Record<string, any>;
+  } catch {
+    return undefined;
+  }
+}
+
+async function loadBackgroundSessionStoreMetrics(params: {
+  cfg: ClawdbotConfig;
+  agentId: string;
+  sessionKey: string;
+}): Promise<BackgroundRunFooterMetrics | undefined> {
+  try {
+    const runtime = tryGetLarkRuntime();
+    if (!runtime) return undefined;
+    const cfgWithSession = params.cfg as Record<string, any>;
+    const sessionStorePath = cfgWithSession?.sessions?.store ?? cfgWithSession?.session?.store;
+    const key = params.sessionKey.trim().toLowerCase();
+    const defaultAgentId = tryResolveDefaultAgentId(params.cfg);
+    const fallbackKey = defaultAgentId ? key.replace(/^(agent):[^:]+:/, `$1:${defaultAgentId}:`) : key;
+    const candidateKeys = fallbackKey !== key ? [key, fallbackKey] : [key];
+
+    const toMetrics = (entry: Record<string, unknown>): BackgroundRunFooterMetrics => ({
+      inputTokens: typeof entry.inputTokens === 'number' ? entry.inputTokens : undefined,
+      outputTokens: typeof entry.outputTokens === 'number' ? entry.outputTokens : undefined,
+      cacheRead: typeof entry.cacheRead === 'number' ? entry.cacheRead : undefined,
+      cacheWrite: typeof entry.cacheWrite === 'number' ? entry.cacheWrite : undefined,
+      totalTokens: typeof entry.totalTokens === 'number' ? entry.totalTokens : undefined,
+      totalTokensFresh: typeof entry.totalTokensFresh === 'boolean' ? entry.totalTokensFresh : undefined,
+      contextTokens: typeof entry.contextTokens === 'number' ? entry.contextTokens : undefined,
+      model: typeof entry.model === 'string' ? entry.model : undefined,
+      sessionId: typeof entry.sessionId === 'string' ? entry.sessionId : undefined,
+    });
+
+    if (typeof readSessionEntryAsync === 'function' && !runtime.agent?.session?.loadSessionStore) {
+      const entry = await readSessionEntryAsync({
+        cfg: params.cfg,
+        agentId: params.agentId,
+        sessionKey: params.sessionKey,
+      });
+      if (entry && typeof entry === 'object') {
+        return toMetrics(entry as Record<string, unknown>);
+      }
+      return undefined;
+    }
+
+    const sessionApi = runtime.agent?.session;
+    if (sessionApi?.resolveStorePath && sessionApi?.loadSessionStore) {
+      const storePath = sessionApi.resolveStorePath(sessionStorePath, { agentId: params.agentId });
+      const store = sessionApi.loadSessionStore(storePath);
+      for (const candidate of candidateKeys) {
+        const val = store?.[candidate];
+        if (val && typeof val === 'object') {
+          return toMetrics(val as Record<string, unknown>);
+        }
+      }
+      return undefined;
+    }
+
+    const channelSession = runtime.channel?.session;
+    if (!channelSession?.resolveStorePath) return undefined;
+    const storePath = channelSession.resolveStorePath(sessionStorePath, { agentId: params.agentId });
+    const raw = await fsp.readFile(storePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const store = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    for (const candidate of candidateKeys) {
+      const val = store[candidate];
+      if (val && typeof val === 'object') {
+        return toMetrics(val as Record<string, unknown>);
+      }
+    }
+    return undefined;
+  } catch (err) {
+    log.debug(`background footer metrics lookup failed: ${String(err)}`);
+    return undefined;
+  }
+}
+
+export async function resolveBackgroundFooterMetrics(params: {
+  cfg: ClawdbotConfig;
+  sessionKey: string;
+  runId?: string;
+  sessionId?: string;
+  resolvedFooter: Required<FeishuFooterConfig>;
+}): Promise<BackgroundRunFooterMetrics | undefined> {
+  const { cfg, sessionKey, runId, sessionId, resolvedFooter } = params;
+  const needsStoreMetrics =
+    resolvedFooter.tokens ||
+    resolvedFooter.cache ||
+    resolvedFooter.context ||
+    resolvedFooter.model ||
+    resolvedFooter.sessionId;
+  if (!needsStoreMetrics) {
+    return sessionId ? { sessionId } : undefined;
+  }
+
+  const cached = lookupRunMetricsEntry({ sessionKey, runId });
+  const agentId =
+    cached?.agentId ?? extractAgentIdFromSessionKey(sessionKey) ?? tryResolveDefaultAgentId(cfg) ?? 'main';
+
+  let rawMetrics: BackgroundRunFooterMetrics | undefined;
+  const runFooter = cached?.runFooterMetrics;
+  const nativeFooter = cached?.nativeFooterMetrics;
+
+  if (runFooter) {
+    const observed: BackgroundRunFooterMetrics = { ...runFooter };
+    const sameNativeModel =
+      nativeFooter?.model &&
+      observed.model &&
+      (observed.model === nativeFooter.model || observed.model.endsWith(`/${nativeFooter.model}`));
+    const sameNativeUsage = (['inputTokens', 'outputTokens', 'cacheRead'] as const).every(
+      (key) => observed[key] === undefined || observed[key] === nativeFooter?.[key],
+    );
+    if (nativeFooter && nativeFooter.sessionId === observed.sessionId && sameNativeModel && sameNativeUsage) {
+      Object.assign(observed, nativeFooter, { model: observed.model });
+      rawMetrics = observed;
+    } else {
+      if (
+        resolvedFooter.context &&
+        typeof observed.inputTokens === 'number' &&
+        Number.isSafeInteger(observed.inputTokens) &&
+        typeof observed.outputTokens === 'number' &&
+        Number.isSafeInteger(observed.outputTokens)
+      ) {
+        const stored = await loadBackgroundSessionStoreMetrics({ cfg, agentId, sessionKey });
+        const sameModel =
+          stored?.model &&
+          observed.model &&
+          (observed.model === stored.model || observed.model.endsWith(`/${stored.model}`));
+        const sameUsage =
+          (observed.inputTokens === undefined || stored?.inputTokens === observed.inputTokens) &&
+          (observed.outputTokens === undefined || stored?.outputTokens === observed.outputTokens) &&
+          (observed.cacheRead === undefined ||
+            stored?.cacheRead === observed.cacheRead ||
+            (typeof stored?.cacheRead === 'number' &&
+              Number.isSafeInteger(stored.cacheRead) &&
+              stored.cacheRead >= 0 &&
+              stored.cacheRead <= observed.cacheRead));
+        if (
+          stored?.sessionId === observed.sessionId &&
+          sameModel &&
+          sameUsage &&
+          stored.totalTokensFresh === true &&
+          typeof stored.totalTokens === 'number' &&
+          Number.isSafeInteger(stored.totalTokens) &&
+          stored.totalTokens >= 0 &&
+          typeof stored.contextTokens === 'number' &&
+          Number.isSafeInteger(stored.contextTokens) &&
+          stored.contextTokens > 0
+        ) {
+          observed.totalTokens = stored.totalTokens;
+          observed.totalTokensFresh = true;
+          observed.contextTokens = stored.contextTokens;
+        }
+      }
+      rawMetrics = observed;
+    }
+  } else if (nativeFooter) {
+    rawMetrics = { ...nativeFooter };
+  } else {
+    const stored = await loadBackgroundSessionStoreMetrics({ cfg, agentId, sessionKey });
+    if (stored && sessionId && stored.sessionId && stored.sessionId !== sessionId) {
+      rawMetrics = { sessionId };
+    } else {
+      rawMetrics = stored ?? (sessionId ? { sessionId } : undefined);
+    }
+  }
+
+  if (rawMetrics && !rawMetrics.sessionId && sessionId) {
+    rawMetrics = { ...rawMetrics, sessionId };
+  } else if (!rawMetrics && sessionId) {
+    rawMetrics = { sessionId };
+  }
+
+  const nativeCodex = !runFooter && Boolean(nativeFooter) && rawMetrics?.model === nativeFooter?.model;
+  return withFooterModelDisplay(rawMetrics, cfg, { nativeCodex }) as BackgroundRunFooterMetrics | undefined;
+}
+
+export function resolveBackgroundFeedbackConfig(
+  cfg: ClawdbotConfig,
+  accountId?: string,
+): { enabled: boolean; accountId: string; config: ResolvedFeedbackConfig } {
+  const account = getLarkAccount(cfg, accountId);
+  const resolvedAccountId = account.accountId;
+  const feedbackCfg = resolveFeedbackConfig(cfg, resolvedAccountId);
+  return {
+    enabled: feedbackCfg.enabled === true,
+    accountId: resolvedAccountId,
+    config: feedbackCfg,
+  };
+}
+
+function canOpenBackgroundFeedbackStore(params: {
+  cfg: ClawdbotConfig;
+  accountId: string;
+  feedbackConfig: ResolvedFeedbackConfig;
+}): boolean {
+  if (!params.feedbackConfig.enabled) return false;
+  try {
+    return Boolean(
+      getFeedbackStore({
+        cfg: params.cfg,
+        accountId: params.accountId,
+        feedbackConfig: params.feedbackConfig,
+        runtime: tryGetLarkRuntime(),
+      }),
+    );
+  } catch (err) {
+    log.debug(`background task feedback store unavailable: ${String(err)}`);
+    return false;
+  }
+}
+
+function persistBackgroundTaskFeedbackTurn(params: {
+  cfg: ClawdbotConfig;
+  accountId: string;
+  feedbackConfig: ResolvedFeedbackConfig;
+  turnId: string;
+  sessionKey: string;
+  sessionId?: string;
+  runId?: string;
+  chatId: string;
+  threadId?: string;
+  replyToMessageId?: string;
+  answerMessageId: string;
+  answerText: string;
+  cardSequence: number;
+  startedAtMs: number;
+  completedAtMs: number;
+}): boolean {
+  if (!params.feedbackConfig.enabled || !params.answerMessageId) return false;
+  const scope = parseFeishuSessionScope(params.sessionKey);
+  const chatType = scope?.kind === 'direct' ? 'p2p' : scope?.kind === 'group' ? 'group' : undefined;
+  const agentId =
+    extractAgentIdFromSessionKey(params.sessionKey) ?? tryResolveDefaultAgentId(params.cfg) ?? undefined;
+  const promptMessageId =
+    params.replyToMessageId?.trim() || (params.runId?.trim() ? `bg:${params.runId.trim()}` : `bg:${params.turnId}`);
+  const runtime = tryGetLarkRuntime();
+  try {
+    registerFeedbackTurn({
+      cfg: params.cfg,
+      feedbackConfig: params.feedbackConfig,
+      runtime,
+      turnId: params.turnId,
+      channel: 'feishu',
+      accountId: params.accountId,
+      agentId,
+      sessionKey: params.sessionKey,
+      sessionId: params.sessionId,
+      runId: params.runId,
+      chatId: params.chatId,
+      threadId: params.threadId,
+      chatType,
+      promptMessageId,
+      promptText: '[后台任务追踪]',
+      status: 'active',
+      startedAtMs: params.startedAtMs,
+    });
+    finalizeFeedbackTurn({
+      cfg: params.cfg,
+      feedbackConfig: params.feedbackConfig,
+      runtime,
+      turnId: params.turnId,
+      accountId: params.accountId,
+      agentId,
+      sessionKey: params.sessionKey,
+      sessionId: params.sessionId,
+      runId: params.runId,
+      chatId: params.chatId,
+      answerMessageId: params.answerMessageId,
+      answerText: params.answerText,
+      status: 'completed',
+      completedAtMs: params.completedAtMs,
+      cardSequence: params.cardSequence,
+    });
+    return true;
+  } catch (err) {
+    log.warn(`background task feedback persistence failed (turnId=${params.turnId}): ${String(err)}`);
+    return false;
   }
 }
 
@@ -896,6 +1443,7 @@ function saveActiveRecord(record: BackgroundTaskCardRecord): void {
     sessionKey: normalizeKey(record.sessionKey),
     accountId: (record.accountId ?? '').trim(),
     chatId: normalizeBareTarget(record.chatId),
+    cardChatId: record.cardChatId ? normalizeBareTarget(record.cardChatId) || undefined : undefined,
     threadId: record.threadId?.trim() || undefined,
     replyToMessageId: record.replyToMessageId?.trim() || undefined,
     sessionId: cleanSessionId(record.sessionId),
@@ -1043,6 +1591,10 @@ export function buildBackgroundTaskCard(params: {
   createdAt: number;
   updatedAt: number;
   sessionId?: string;
+  footer?: FeishuFooterConfig;
+  footerMetrics?: BackgroundRunFooterMetrics;
+  elapsedMs?: number;
+  feedback?: BackgroundTaskCardFeedbackOptions;
 }): Record<string, unknown> {
   const { status, entries, createdAt, updatedAt } = params;
   const stageCount = Math.max(1, entries.length);
@@ -1144,33 +1696,97 @@ export function buildBackgroundTaskCard(params: {
   });
   elements.push(...(contentElements as unknown as Record<string, unknown>[]));
 
-  elements.push({ tag: 'hr' });
+  const isTerminal = status !== 'running';
+  const sid = cleanSessionId(params.sessionId ?? params.footerMetrics?.sessionId);
+  const hasConfiguredFooter = Boolean(params.footer && Object.values(params.footer).some(Boolean));
 
-  const updateClock = formatClockTime(updatedAt);
-  const elapsedMs = Math.max(0, updatedAt - createdAt);
-  const elapsedPartZh = elapsedMs >= 1000 ? ` · 耗时 ${formatElapsed(elapsedMs)}` : '';
-  const elapsedPartEn = elapsedMs >= 1000 ? ` · Elapsed ${formatElapsed(elapsedMs)}` : '';
-  const sid = cleanSessionId(params.sessionId);
+  const zhFooterLines: string[] = [];
+  const enFooterLines: string[] = [];
 
-  const zhFooterLines = [`${headerSpec.zhFooterPrefix} · 更新于 ${updateClock} · 共 ${stageCount} 阶段${elapsedPartZh}`];
-  const enFooterLines = [
-    `${headerSpec.enFooterPrefix} · Updated ${updateClock} · ${stageCount} stage${stageCount === 1 ? '' : 's'}${elapsedPartEn}`,
-  ];
-  if (sid) {
-    // Plain text (no inline-code backticks) so Feishu CardKit 2.0 chat search matches the session UUID.
-    zhFooterLines.push(`会话 ID：${sid}`);
-    enFooterLines.push(`Session ID: ${sid}`);
+  if (isTerminal && hasConfiguredFooter) {
+    const effectiveMetrics: BackgroundRunFooterMetrics | undefined =
+      params.footerMetrics || sid
+        ? { ...(params.footerMetrics ?? {}), ...(sid && !params.footerMetrics?.sessionId ? { sessionId: sid } : {}) }
+        : undefined;
+    const effectiveElapsedMs =
+      typeof params.elapsedMs === 'number' && Number.isFinite(params.elapsedMs) && params.elapsedMs >= 0
+        ? params.elapsedMs
+        : updatedAt > createdAt
+          ? updatedAt - createdAt
+          : undefined;
+    const fp = formatFooterRuntimeSegments({
+      footer: params.footer,
+      metrics: effectiveMetrics,
+      elapsedMs: effectiveElapsedMs,
+      isError: false,
+    });
+    const primaryZh = [...fp.primaryZh];
+    const primaryEn = [...fp.primaryEn];
+    if (params.footer?.status && primaryZh.length > 0) {
+      primaryZh[0] = headerSpec.zhFooterPrefix;
+      primaryEn[0] = headerSpec.enFooterPrefix;
+      if (stageCount > 1) {
+        primaryZh.splice(1, 0, `共 ${stageCount} 阶段`);
+        primaryEn.splice(1, 0, `${stageCount} stages`);
+      }
+    } else if (stageCount > 1) {
+      primaryZh.unshift(`共 ${stageCount} 阶段`);
+      primaryEn.unshift(`${stageCount} stages`);
+    }
+    if (primaryZh.length > 0) {
+      zhFooterLines.push(primaryZh.join(' · '));
+      enFooterLines.push(primaryEn.join(' · '));
+    }
+    if (fp.detailZh.length > 0) {
+      zhFooterLines.push(fp.detailZh.join(' · '));
+      enFooterLines.push(fp.detailEn.join(' · '));
+    }
+    if (fp.sessionZh) {
+      zhFooterLines.push(fp.sessionZh);
+      enFooterLines.push(fp.sessionEn);
+    }
+  } else {
+    const updateClock = formatClockTime(updatedAt);
+    const elapsedMs =
+      typeof params.elapsedMs === 'number' && Number.isFinite(params.elapsedMs) && params.elapsedMs >= 0
+        ? params.elapsedMs
+        : Math.max(0, updatedAt - createdAt);
+    const elapsedPartZh = elapsedMs >= 1000 ? ` · 耗时 ${formatElapsed(elapsedMs)}` : '';
+    const elapsedPartEn = elapsedMs >= 1000 ? ` · Elapsed ${formatElapsed(elapsedMs)}` : '';
+    zhFooterLines.push(`${headerSpec.zhFooterPrefix} · 更新于 ${updateClock} · 共 ${stageCount} 阶段${elapsedPartZh}`);
+    enFooterLines.push(
+      `${headerSpec.enFooterPrefix} · Updated ${updateClock} · ${stageCount} stage${stageCount === 1 ? '' : 's'}${elapsedPartEn}`,
+    );
+    if (sid) {
+      // Plain text (no inline-code backticks) so Feishu CardKit 2.0 chat search matches the session UUID.
+      zhFooterLines.push(`会话 ID：${sid}`);
+      enFooterLines.push(`Session ID: ${sid}`);
+    }
   }
 
-  elements.push({
-    tag: 'markdown',
-    content: enFooterLines.join('\n'),
-    i18n_content: {
-      zh_cn: zhFooterLines.join('\n'),
-      en_us: enFooterLines.join('\n'),
-    },
-    text_size: 'notation',
-  });
+  if (zhFooterLines.length > 0) {
+    elements.push({ tag: 'hr' });
+    elements.push({
+      tag: 'markdown',
+      content: enFooterLines.join('\n'),
+      i18n_content: {
+        zh_cn: zhFooterLines.join('\n'),
+        en_us: enFooterLines.join('\n'),
+      },
+      text_size: 'notation',
+    });
+  }
+
+  const terminalFeedback = isTerminal && params.feedback?.turnId ? params.feedback : undefined;
+  if (terminalFeedback) {
+    elements.push(
+      ...(buildFeedbackElements(
+        terminalFeedback.turnId,
+        terminalFeedback.selected,
+        terminalFeedback.portal,
+      ) as Record<string, unknown>[]),
+    );
+  }
 
   const plainSummary = stripVChartFencesForSummary(safeLatest)
     .replace(/[*_`#>[\]()~]/g, '')
@@ -1185,6 +1801,7 @@ export function buildBackgroundTaskCard(params: {
       update_multi: true,
       locales: ['zh_cn', 'en_us'],
       summary: { content: summaryContent },
+      ...(terminalFeedback?.portal?.enabled ? { enable_forward_interaction: true } : {}),
     },
     header: {
       title: {
@@ -1318,6 +1935,27 @@ export async function deliverBackgroundTaskCard(
       recordSessionKeyIdentity(sk, effectiveSessionId);
     }
 
+    const isTerminal = status !== 'running';
+    const account = getLarkAccount(params.cfg, params.accountId ?? existing?.accountId);
+    const resolvedFooter = resolveFooterConfig(account.config?.footer);
+    const feedbackInfo = resolveBackgroundFeedbackConfig(params.cfg, params.accountId ?? existing?.accountId);
+    const runStartedAt = resolveRunStartedAt({ sessionKey: sk, runId: params.runId });
+    const runElapsedMs =
+      runStartedAt !== undefined && runStartedAt <= now ? Math.max(0, now - runStartedAt) : undefined;
+    const footerMetrics = isTerminal
+      ? await resolveBackgroundFooterMetrics({
+          cfg: params.cfg,
+          sessionKey: sk,
+          runId: params.runId,
+          sessionId: effectiveSessionId,
+          resolvedFooter,
+        })
+      : undefined;
+    const resolvedSessionId = cleanSessionId(footerMetrics?.sessionId) ?? effectiveSessionId;
+    if (resolvedSessionId) {
+      recordSessionKeyIdentity(sk, resolvedSessionId);
+    }
+
     // Path 1: Update existing active tracker card in place
     if (existing) {
       const prevEntry = existing.entries[existing.entries.length - 1];
@@ -1329,12 +1967,45 @@ export async function deliverBackgroundTaskCard(
       }
       const nextEntries = appendStageEntry(existing.entries, trimmedText, now);
       const nextSeq = (Number.isSafeInteger(existing.sequence) ? existing.sequence : 1) + 1;
+      const chainElapsedMs = Math.max(0, now - existing.createdAt);
+      const path1ElapsedMs =
+        runElapsedMs !== undefined ? Math.max(chainElapsedMs, runElapsedMs) : chainElapsedMs;
+
+      let path1Feedback: BackgroundTaskCardFeedbackOptions | undefined;
+      if (isTerminal && feedbackInfo.enabled && existing.cardMessageId) {
+        const turnId = crypto.randomUUID();
+        const persisted = persistBackgroundTaskFeedbackTurn({
+          cfg: params.cfg,
+          accountId: feedbackInfo.accountId,
+          feedbackConfig: feedbackInfo.config,
+          turnId,
+          sessionKey: existing.sessionKey,
+          sessionId: resolvedSessionId,
+          runId: params.runId?.trim() || existing.lastRunId,
+          chatId: existing.cardChatId || existing.chatId,
+          threadId: existing.threadId,
+          replyToMessageId: existing.replyToMessageId ?? params.replyToMessageId,
+          answerMessageId: existing.cardMessageId,
+          answerText: trimmedText,
+          cardSequence: nextSeq,
+          startedAtMs: Math.min(existing.createdAt, runStartedAt ?? existing.createdAt),
+          completedAtMs: now,
+        });
+        if (persisted) {
+          path1Feedback = { turnId, portal: feedbackInfo.config.portal };
+        }
+      }
+
       const card = buildBackgroundTaskCard({
         status,
         entries: nextEntries,
         createdAt: existing.createdAt,
         updatedAt: now,
-        sessionId: effectiveSessionId,
+        sessionId: resolvedSessionId,
+        footer: isTerminal ? resolvedFooter : undefined,
+        footerMetrics,
+        elapsedMs: path1ElapsedMs,
+        feedback: path1Feedback,
       });
 
       try {
@@ -1350,7 +2021,7 @@ export async function deliverBackgroundTaskCard(
           saveActiveRecord({
             ...existing,
             sequence: nextSeq,
-            sessionId: effectiveSessionId,
+            sessionId: resolvedSessionId,
             status,
             lastRunId: params.runId?.trim() || existing.lastRunId,
             updatedAt: now,
@@ -1368,7 +2039,7 @@ export async function deliverBackgroundTaskCard(
         log.info(
           `updated background task tracker card in place (cardId=${existing.cardId}, seq=${nextSeq}, status=${status}, stages=${nextEntries.length}, chat=${existing.chatId}, thread=${existing.threadId ?? '-'})`,
         );
-        return { messageId: existing.cardMessageId ?? existing.cardId, chatId: existing.chatId };
+        return { messageId: existing.cardMessageId ?? existing.cardId, chatId: existing.cardId ? existing.cardChatId ?? existing.chatId : existing.chatId };
       } catch (err) {
         log.warn(
           `failed to update background task tracker card in place (cardId=${existing.cardId}, seq=${nextSeq}); recreating fresh tracker card: ${String(err)}`,
@@ -1384,12 +2055,30 @@ export async function deliverBackgroundTaskCard(
 
     // Path 2: Create a fresh CardKit v2 tracker card and deliver strictly within scope/thread
     const entries: BackgroundTaskStageEntry[] = [{ text: trimmedText, recordedAt: now }];
+    let path2FeedbackTurnId: string | undefined;
+    if (
+      isTerminal &&
+      feedbackInfo.enabled &&
+      canOpenBackgroundFeedbackStore({
+        cfg: params.cfg,
+        accountId: feedbackInfo.accountId,
+        feedbackConfig: feedbackInfo.config,
+      })
+    ) {
+      path2FeedbackTurnId = crypto.randomUUID();
+    }
     const card = buildBackgroundTaskCard({
       status,
       entries,
       createdAt: now,
       updatedAt: now,
-      sessionId: effectiveSessionId,
+      sessionId: resolvedSessionId,
+      footer: isTerminal ? resolvedFooter : undefined,
+      footerMetrics,
+      elapsedMs: runElapsedMs,
+      feedback: path2FeedbackTurnId
+        ? { turnId: path2FeedbackTurnId, portal: feedbackInfo.config.portal }
+        : undefined,
     });
 
     try {
@@ -1418,18 +2107,37 @@ export async function deliverBackgroundTaskCard(
           sessionKey: sk,
           accountId: accountKey,
           chatId: bareChatId,
+          cardChatId: sendResult.chatId || undefined,
           threadId: params.threadId?.trim() || undefined,
           replyToMessageId: params.replyToMessageId?.trim() || undefined,
           replyInThread: params.replyInThread,
           cardId,
           cardMessageId: sendResult.messageId || undefined,
           sequence: 1,
-          sessionId: effectiveSessionId,
+          sessionId: resolvedSessionId,
           status,
           lastRunId: params.runId?.trim() || undefined,
           createdAt: now,
           updatedAt: now,
           entries,
+        });
+      } else if (path2FeedbackTurnId && sendResult.messageId) {
+        persistBackgroundTaskFeedbackTurn({
+          cfg: params.cfg,
+          accountId: feedbackInfo.accountId,
+          feedbackConfig: feedbackInfo.config,
+          turnId: path2FeedbackTurnId,
+          sessionKey: sk,
+          sessionId: resolvedSessionId,
+          runId: params.runId?.trim() || undefined,
+          chatId: sendResult.chatId || bareChatId,
+          threadId: params.threadId?.trim() || undefined,
+          replyToMessageId: params.replyToMessageId?.trim() || undefined,
+          answerMessageId: sendResult.messageId,
+          answerText: trimmedText,
+          cardSequence: 1,
+          startedAtMs: runStartedAt ?? now,
+          completedAtMs: now,
         });
       }
 
@@ -1499,12 +2207,61 @@ export function scheduleBackgroundTaskCardIdleFinalize(params: {
 
       const now = Date.now();
       const nextSeq = (Number.isSafeInteger(latest.sequence) ? latest.sequence : 1) + 1;
+      const effectiveAccountId = latest.accountId || undefined;
+      const account = getLarkAccount(latestCfg, effectiveAccountId);
+      const resolvedFooter = resolveFooterConfig(account.config?.footer);
+      const feedbackInfo = resolveBackgroundFeedbackConfig(latestCfg, effectiveAccountId);
+      const runStartedAt = resolveRunStartedAt({ sessionKey: sk, runId: runId ?? latest.lastRunId });
+      const runElapsedMs =
+        runStartedAt !== undefined && runStartedAt <= now ? Math.max(0, now - runStartedAt) : undefined;
+      const baseSessionId = latest.sessionId ?? resolveSessionIdForKey(sk);
+      const footerMetrics = await resolveBackgroundFooterMetrics({
+        cfg: latestCfg,
+        sessionKey: sk,
+        runId: runId ?? latest.lastRunId,
+        sessionId: baseSessionId,
+        resolvedFooter,
+      });
+      const resolvedSessionId = cleanSessionId(footerMetrics?.sessionId) ?? baseSessionId;
+      const chainElapsedMs = Math.max(0, now - latest.createdAt);
+      const idleElapsedMs = runElapsedMs !== undefined ? Math.max(chainElapsedMs, runElapsedMs) : chainElapsedMs;
+      const latestText = latest.entries[latest.entries.length - 1]?.text ?? '';
+
+      let idleFeedback: BackgroundTaskCardFeedbackOptions | undefined;
+      if (feedbackInfo.enabled && latest.cardMessageId) {
+        const turnId = crypto.randomUUID();
+        const persisted = persistBackgroundTaskFeedbackTurn({
+          cfg: latestCfg,
+          accountId: feedbackInfo.accountId,
+          feedbackConfig: feedbackInfo.config,
+          turnId,
+          sessionKey: latest.sessionKey,
+          sessionId: resolvedSessionId,
+          runId: runId ?? latest.lastRunId,
+          chatId: latest.cardChatId || latest.chatId,
+          threadId: latest.threadId,
+          replyToMessageId: latest.replyToMessageId,
+          answerMessageId: latest.cardMessageId,
+          answerText: latestText,
+          cardSequence: nextSeq,
+          startedAtMs: Math.min(latest.createdAt, runStartedAt ?? latest.createdAt),
+          completedAtMs: now,
+        });
+        if (persisted) {
+          idleFeedback = { turnId, portal: feedbackInfo.config.portal };
+        }
+      }
+
       const card = buildBackgroundTaskCard({
         status: 'completed',
         entries: latest.entries,
         createdAt: latest.createdAt,
         updatedAt: now,
-        sessionId: latest.sessionId ?? resolveSessionIdForKey(sk),
+        sessionId: resolvedSessionId,
+        footer: resolvedFooter,
+        footerMetrics,
+        elapsedMs: idleElapsedMs,
+        feedback: idleFeedback,
       });
       try {
         await updateCardKitCard({
@@ -1512,7 +2269,7 @@ export function scheduleBackgroundTaskCardIdleFinalize(params: {
           cardId: latest.cardId,
           card,
           sequence: nextSeq,
-          accountId: latest.accountId || undefined,
+          accountId: effectiveAccountId,
         });
         clearBackgroundTaskCard({
           sessionKey: latest.sessionKey,

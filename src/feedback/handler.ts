@@ -112,11 +112,78 @@ function handleFeedbackCardAction(data, cfg, accountId) {
         return { toast: { type: 'error', content: '反馈记录失败，请稍后重试' } };
     }
 }
+const FEEDBACK_SUPPRESSED_REACTION_EMOJIS = Object.freeze(new Set([
+    // Canonical feedback signals (mirrors DEFAULT_REACTION_MAP)
+    'THUMBSUP',
+    'THUMBSDOWN',
+    'DONE',
+    // Common Feishu acknowledgment / praise / approval reactions that express
+    // passive sentiment rather than a follow-up prompt for the AI model.
+    'OK',
+    'APPLAUSE',
+    'CLAP',
+    'JIAYI',
+    'HEART',
+    'FINGERHEART',
+    'MUSCLE',
+    'SALUTE',
+    'SMILE',
+    'ROSE',
+    'CHECKMARK',
+    'LGTM',
+    'GET',
+    'YES',
+    'THANKS',
+    'THANKYOU',
+    'PRAISE',
+    'AWESOME',
+    'SIXSIXSIX',
+    'PARTY',
+    'TROPHY',
+    'FIRE',
+    'STAR',
+    '100',
+    'BEER',
+    'CHEERS',
+]));
+function isFeedbackOwnedReactionEmoji(emojiType, signalMap) {
+    const normalized = typeof emojiType === 'string' ? emojiType.trim().toUpperCase() : '';
+    if (!normalized)
+        return false;
+    if (signalMap && typeof signalMap === 'object' && Object.prototype.hasOwnProperty.call(signalMap, normalized)) {
+        return true;
+    }
+    return FEEDBACK_SUPPRESSED_REACTION_EMOJIS.has(normalized);
+}
+function isFeedbackOwnedReaction(cfg, accountId, emojiType) {
+    const settings = (0, store_1.resolveFeedbackConfig)(cfg, accountId);
+    if (!settings?.enabled)
+        return false;
+    return isFeedbackOwnedReactionEmoji(emojiType, settings.reactions?.signalMap);
+}
 /**
  * Phase-two native reactions are opt-in supplementary signals. A handled
  * reaction is consumed here so it does not create a synthetic agent turn.
+ *
+ * When footer feedback is enabled (`feedback.enabled === true`), thumbs-up and
+ * related feedback/acknowledgment reactions are also flagged `feedbackOwned: true`
+ * so callers suppress synthetic AI turns even on unregistered or legacy cards.
  */
 function handleFeedbackReaction(event, cfg, accountId, action = 'created') {
+    const settings = (0, store_1.resolveFeedbackConfig)(cfg, accountId);
+    const feedbackEnabled = settings?.enabled === true;
+    const feedbackOwned = feedbackEnabled &&
+        isFeedbackOwnedReactionEmoji(event?.reaction_type?.emoji_type, settings?.reactions?.signalMap);
+    if (event?.operator_type === 'app') {
+        return {
+            handled: false,
+            accepted: false,
+            recorded: false,
+            reason: 'app_operator',
+            feedbackEnabled,
+            feedbackOwned: false,
+        };
+    }
     try {
         const reactionEventId = event?.event_id ??
             event?.header?.event_id ??
@@ -150,6 +217,8 @@ function handleFeedbackReaction(event, cfg, accountId, action = 'created') {
         return {
             handled: accepted,
             accepted,
+            feedbackEnabled,
+            feedbackOwned,
             ...result,
         };
     }
@@ -158,11 +227,14 @@ function handleFeedbackReaction(event, cfg, accountId, action = 'created') {
             accountId,
             error: String(err),
         });
-        return { handled: false, accepted: false };
+        return { handled: false, accepted: false, feedbackEnabled, feedbackOwned };
     }
 }
 
 export {
+  FEEDBACK_SUPPRESSED_REACTION_EMOJIS,
   handleFeedbackCardAction,
   handleFeedbackReaction,
+  isFeedbackOwnedReaction,
+  isFeedbackOwnedReactionEmoji,
 };

@@ -24,10 +24,21 @@ import {
   _resetActiveControllerRegistryForTesting,
 } from "../src/card/streaming-card-controller";
 import {
+  RESTART_INTERRUPTED_NOTICE,
+  RESTART_RESUMING_NOTICE,
   _resetRestartCardRecoveryForTesting,
+  finalizeRestartRecoveryFailure,
   findRestartRecoveryCard,
+  markGatewayStopping,
+  observeRestartRecoveryRunStarted,
+  observeRestartRecoveryToolEvent,
   saveRestartRecoveryCard,
 } from "../src/card/restart-card-recovery";
+import {
+  _resetBackgroundTaskCardForTesting,
+  observeBackgroundRunLlmMetrics,
+} from "../src/card/background-task-card";
+import { closeFeedbackStores, FeedbackStore } from "../src/feedback/store";
 
 const dummyCfg = { channels: { feishu: {} } } as any;
 
@@ -509,6 +520,449 @@ describe("in-place restart-interrupted card recovery", () => {
     expect(findRestartRecoveryCard({ sessionKey: groupSk, accountId: "bill-sentinel", chatId: "ou_dm_user_1" })).toBeUndefined();
     expect(findRestartRecoveryCard({ sessionKey: groupSk, accountId: "bill-sentinel", chatId: "oc_group_other" })).toBeUndefined();
     expect(findRestartRecoveryCard({ sessionKey: groupSk, accountId: "bill-sentinel", chatId: "oc_group_iso_1" })?.cardId).toBe("card_group_1");
+  });
+
+  it("Gap 1: preserves non-empty partial answer AND appends restart interruption notice + footer status + feedback metadata on abortCard", async () => {
+    const sk = "agent:bill-sentinel:feishu:group:oc_group_1:thread:omt_topic_1";
+    const turnId = "11111111-1111-4111-8111-111111111111";
+    const cardUpdateMock = vi.fn(async () => ({ code: 0, msg: "success" }));
+    const cardSettingsMock = vi.fn(async () => ({ code: 0, msg: "success" }));
+    vi.spyOn(LarkClient, "runtime", "get").mockReturnValue({
+      state: { resolveStateDir: () => tmpDir },
+    } as any);
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: {
+        cardkit: {
+          v1: {
+            card: {
+              update: cardUpdateMock,
+              settings: cardSettingsMock,
+            },
+          },
+        },
+      },
+    } as any);
+
+    const ctrl = new StreamingCardController({
+      cfg: dummyCfg,
+      accountId: "bill-sentinel",
+      chatId: "oc_group_1",
+      threadId: "omt_topic_1",
+      agentId: "bill-sentinel",
+      sessionKey: sk,
+      replyToMessageId: "om_question_1",
+      replyInThread: true,
+      progressDisplay: "live-and-collapsed",
+      nativeProgress: true,
+      bufferFinalUntilComplete: true,
+      toolUseDisplay: { mode: "on", showToolUse: true, showToolResultDetails: false, showFullPaths: false },
+      resolvedFooter: {
+        status: true,
+        elapsed: true,
+        tokens: true,
+        cache: true,
+        context: true,
+        model: true,
+        sessionId: true,
+      },
+      completionGuard: { enabled: true },
+      feedback: {
+        turnId,
+        accountId: "bill-sentinel",
+        agentId: "bill-sentinel",
+        sessionKey: sk,
+        chatId: "oc_group_1",
+        threadId: "omt_topic_1",
+        sourceMessageId: "om_question_1",
+        requesterId: "ou_requester_1",
+        chatType: "group",
+        sourceText: "帮我查询今年7月1日到现在做过价格变更的商品清单",
+        eligibleSkills: ["billing-product"],
+        startedAt: Date.now() - 120_000,
+      },
+    } as any);
+    (ctrl as any).cardKit.cardKitCardId = "card_restart_gap1";
+    (ctrl as any).cardKit.originalCardKitCardId = "card_restart_gap1";
+    (ctrl as any).cardKit.cardMessageId = "om_card_gap1";
+    (ctrl as any).cardKit.cardKitSequence = 4;
+    (ctrl as any).phase = "streaming";
+    (ctrl as any).agentSessionId = "04372713-7d32-4d8a-a3aa-9bd3fce165ac";
+    (ctrl as any).text.accumulatedText = "已完成初步拉取，正在汇总商品计费项变更明细...";
+    (ctrl as any).progress.completedText = "已核验 282 个商品版本历史";
+
+    await ctrl.abortCard({ isRestartShutdown: true });
+
+    expect(cardUpdateMock).toHaveBeenCalledTimes(1);
+    const updatedCardJson = JSON.parse((cardUpdateMock.mock.calls[0][0] as any).data.card.data);
+    const serialized = JSON.stringify(updatedCardJson);
+    // Must keep partial progress AND explicitly display restart interruption notice
+    expect(serialized).toContain("已完成初步拉取，正在汇总商品计费项变更明细...");
+    expect(serialized).toContain(RESTART_INTERRUPTED_NOTICE);
+    expect(serialized).toContain("服务重启中（待自动恢复）");
+    expect(serialized).not.toContain('"已停止"');
+
+    // Must persist preAbortText, preAbortProgressText, and feedback metadata for post-restart parity
+    const saved = findRestartRecoveryCard({ sessionKey: sk, accountId: "bill-sentinel", chatId: "oc_group_1", threadId: "omt_topic_1" });
+    expect(saved).toBeDefined();
+    expect(saved?.preAbortText).toContain("已完成初步拉取");
+    expect(saved?.preAbortProgressText).toContain("已核验 282 个商品版本历史");
+    expect(saved?.feedback?.turnId).toBe(turnId);
+    expect(saved?.feedback?.sourceMessageId).toBe("om_question_1");
+    expect(saved?.feedback?.requesterId).toBe("ou_requester_1");
+    expect(saved?.sessionId).toBe("04372713-7d32-4d8a-a3aa-9bd3fce165ac");
+  });
+
+  it("Gaps 2 & 3: refreshes card live during recovery (resuming + tool steps) and delivers complete terminal card with full footer metrics, progress panel, and feedback controls", async () => {
+    _resetRestartCardRecoveryForTesting(storeFile, { progressThrottleMs: 0 });
+    _resetBackgroundTaskCardForTesting();
+    const dbPath = path.join(tmpDir, "feedback.sqlite");
+    const origTurnId = "22222222-2222-4222-8222-222222222222";
+    const prodCfg = {
+      channels: {
+        feishu: {
+          appId: "cli_bill_sentinel",
+          appSecret: "secret",
+          footer: {
+            status: true,
+            elapsed: true,
+            tokens: true,
+            cache: true,
+            context: true,
+            model: true,
+            sessionId: true,
+          },
+          feedback: {
+            enabled: true,
+            contentMode: "preview",
+            databasePath: dbPath,
+            nativeReactions: true,
+          },
+          accounts: {
+            "bill-sentinel": {
+              enabled: true,
+              appId: "cli_bill_sentinel",
+              appSecret: "secret",
+            },
+          },
+        },
+      },
+    } as any;
+
+    const sk = "agent:bill-sentinel:feishu:group:oc_group_live:thread:omt_topic_live";
+    saveRestartRecoveryCard({
+      sessionKey: sk,
+      accountId: "bill-sentinel",
+      chatId: "oc_group_live",
+      threadId: "omt_topic_live",
+      replyToMessageId: "om_question_live",
+      replyInThread: true,
+      cardId: "card_live_rec_1",
+      cardMessageId: "om_card_live_rec_1",
+      sequence: 10,
+      resolvedFooter: {
+        status: true,
+        elapsed: true,
+        tokens: true,
+        cache: true,
+        context: true,
+        model: true,
+        sessionId: true,
+      },
+      sessionId: "04372713-7d32-4d8a-a3aa-9bd3fce165ac",
+      createdAt: Date.now() - 180_000,
+      abortedAt: Date.now() - 30_000,
+      preAbortText: "重启前已完成基础数据拉取",
+      preAbortProgressText: "重启前步骤：查询 RDS 商品版本表",
+      feedback: {
+        turnId: origTurnId,
+        accountId: "bill-sentinel",
+        agentId: "bill-sentinel",
+        sessionKey: sk,
+        chatId: "oc_group_live",
+        threadId: "omt_topic_live",
+        sourceMessageId: "om_question_live",
+        requesterId: "ou_requester_live",
+        chatType: "group",
+        sourceText: "查询价格变更清单",
+        eligibleSkills: ["billing-product"],
+        startedAt: Date.now() - 180_000,
+      },
+    });
+
+    const cardUpdateMock = vi.fn(async () => ({ code: 0, msg: "success" }));
+    const msgCreateMock = vi.fn();
+    const msgReplyMock = vi.fn();
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: {
+        cardkit: { v1: { card: { update: cardUpdateMock } } },
+        im: { message: { create: msgCreateMock, reply: msgReplyMock } },
+      },
+    } as any);
+
+    try {
+      // 1. Recovery run starts -> updates interrupted card in place to resuming status (seq 11)
+      const started = await observeRestartRecoveryRunStarted({
+        sessionKey: sk,
+        runId: "run-resumed-1",
+        sessionId: "04372713-7d32-4d8a-a3aa-9bd3fce165ac",
+        cfg: prodCfg,
+      });
+      expect(started).toBe(true);
+      expect(cardUpdateMock).toHaveBeenCalledTimes(1);
+      expect((cardUpdateMock.mock.calls[0][0] as any).data.sequence).toBe(11);
+      const resumingCardStr = (cardUpdateMock.mock.calls[0][0] as any).data.card.data;
+      expect(resumingCardStr).toContain(RESTART_RESUMING_NOTICE);
+      expect(resumingCardStr).toContain("重启前已完成基础数据拉取");
+      expect(resumingCardStr).toContain("重启恢复排查中");
+
+      // 2. Tool calls during recovery refresh progress in place with monotonic sequence (seq 12, 13)
+      await observeRestartRecoveryToolEvent({
+        phase: "start",
+        sessionKey: sk,
+        toolName: "exec",
+        cfg: prodCfg,
+      });
+      await observeRestartRecoveryToolEvent({
+        phase: "result",
+        sessionKey: sk,
+        toolName: "exec",
+        durationMs: 1400,
+        cfg: prodCfg,
+      });
+      expect(cardUpdateMock).toHaveBeenCalledTimes(3);
+      expect((cardUpdateMock.mock.calls[1][0] as any).data.sequence).toBe(12);
+      expect((cardUpdateMock.mock.calls[1][0] as any).data.card.data).toContain("当前：执行命令");
+      expect((cardUpdateMock.mock.calls[2][0] as any).data.sequence).toBe(13);
+      expect((cardUpdateMock.mock.calls[2][0] as any).data.card.data).toContain("已完成 1 步工具调用");
+
+      // 3. LLM usage observed during resumed run feeds full footer metrics
+      observeBackgroundRunLlmMetrics(
+        "input",
+        { runId: "run-resumed-1", sessionId: "04372713-7d32-4d8a-a3aa-9bd3fce165ac", provider: "ark", model: "google/gemini-4-neon" },
+        { sessionKey: sk, agentId: "bill-sentinel" },
+      );
+      observeBackgroundRunLlmMetrics(
+        "output",
+        {
+          runId: "run-resumed-1",
+          sessionId: "04372713-7d32-4d8a-a3aa-9bd3fce165ac",
+          provider: "ark",
+          model: "google/gemini-4-neon",
+          usage: { input: 12_000, output: 3_400, cacheRead: 80_000, cacheWrite: 0 },
+        },
+        { sessionKey: sk, agentId: "bill-sentinel" },
+      );
+
+      // 4. Final reply delivered via outbound -> updates card in place at seq 14 with full parity
+      evaluateFeishuReplyPayloadSending(
+        { kind: "final", channel: "feishu", sessionKey: sk, runId: "run-resumed-1", payload: { text: "**结论**：共 282 个商品发生价格变更。" } },
+        { channelId: "feishu", accountId: "bill-sentinel", conversationId: "chat:oc_group_live", sessionKey: sk, runId: "run-resumed-1" },
+      );
+
+      const res = await feishuOutbound.sendText!({
+        cfg: prodCfg,
+        to: "chat:oc_group_live",
+        text: "**结论**：共 282 个商品发生价格变更。",
+        accountId: "bill-sentinel",
+        threadId: "omt_topic_live",
+      });
+
+      expect(res.messageId).toBe("om_card_live_rec_1");
+      expect(cardUpdateMock).toHaveBeenCalledTimes(4);
+      expect((cardUpdateMock.mock.calls[3][0] as any).data.sequence).toBe(14);
+      const finalCardStr = (cardUpdateMock.mock.calls[3][0] as any).data.card.data;
+      expect(finalCardStr).toContain("共 282 个商品发生价格变更");
+      expect(finalCardStr).toContain("已完成");
+      expect(finalCardStr).toContain("ark/google/gemini-4-neon");
+      expect(finalCardStr).toContain("↑ 12.0k ↓ 3.4k");
+      expect(finalCardStr).toContain("缓存读取 80.0k (87%)");
+      expect(finalCardStr).toContain("会话 ID：04372713-7d32-4d8a-a3aa-9bd3fce165ac");
+      // Collapsible progress summary includes pre-abort + recovery steps
+      expect(finalCardStr).toContain("重启前步骤：查询 RDS 商品版本表");
+      expect(finalCardStr).toContain("服务重启后已自动恢复，续跑执行 1 步工具调用");
+      // Feedback buttons present and reuse original turnId
+      expect(finalCardStr).toContain("👍 有帮助");
+      expect(finalCardStr).toContain("✅ 已解决");
+      expect(finalCardStr).toContain(origTurnId);
+
+      // Feedback SQLite store persisted the completed turn with matching sequence 14
+      const store = new FeedbackStore({ databasePath: dbPath, cleanupEnabled: false });
+      try {
+        const turn = store.getTurn(origTurnId);
+        expect(turn?.status).toBe("completed");
+        expect(turn?.primary_answer_message_id).toBe("om_card_live_rec_1");
+        const seqRow = (store as any).db
+          .prepare("SELECT last_sequence FROM feedback_card_sequences WHERE turn_id = ?")
+          .get(origTurnId);
+        expect(seqRow?.last_sequence).toBe(14);
+      } finally {
+        store.close();
+      }
+
+      expect(msgCreateMock).not.toHaveBeenCalled();
+      expect(msgReplyMock).not.toHaveBeenCalled();
+      expect(findRestartRecoveryCard({ sessionKey: sk })).toBeUndefined();
+    } finally {
+      closeFeedbackStores();
+      _resetBackgroundTaskCardForTesting();
+    }
+  });
+
+  it("Gap 3: retries without charts (sequence + 1) if CardKit rejects VChart elements during recovery delivery and syncs feedback cardSequence", async () => {
+    const dbPath = path.join(tmpDir, "feedback-chart-fallback.sqlite");
+    const chartTurnId = "33333333-3333-4333-8333-333333333333";
+    const prodCfg = {
+      channels: {
+        feishu: {
+          appId: "cli_bill_sentinel",
+          appSecret: "secret",
+          footer: { status: true, elapsed: true, sessionId: true },
+          feedback: { enabled: true, databasePath: dbPath },
+          accounts: {
+            "bill-sentinel": { enabled: true, appId: "cli_bill_sentinel", appSecret: "secret" },
+          },
+        },
+      },
+    } as any;
+
+    const sk = "agent:bill-sentinel:feishu:group:oc_chart_fb:thread:omt_chart_1";
+    saveRestartRecoveryCard({
+      sessionKey: sk,
+      accountId: "bill-sentinel",
+      chatId: "oc_chart_fb",
+      threadId: "omt_chart_1",
+      replyToMessageId: "om_q_chart",
+      replyInThread: true,
+      cardId: "card_chart_fb_1",
+      cardMessageId: "om_card_chart_fb_1",
+      sequence: 20,
+      resolvedFooter: { status: true, elapsed: true, sessionId: true },
+      sessionId: "sess-chart-fb",
+      createdAt: Date.now() - 60_000,
+      abortedAt: Date.now() - 10_000,
+      feedback: {
+        turnId: chartTurnId,
+        accountId: "bill-sentinel",
+        agentId: "bill-sentinel",
+        sessionKey: sk,
+        chatId: "oc_chart_fb",
+        threadId: "omt_chart_1",
+        sourceMessageId: "om_q_chart",
+        startedAt: Date.now() - 60_000,
+      },
+    });
+
+    const cardUpdateMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("cardkit chart spec rejected"))
+      .mockResolvedValueOnce({ code: 0, msg: "success" });
+    const msgReplyMock = vi.fn();
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: {
+        cardkit: { v1: { card: { update: cardUpdateMock } } },
+        im: { message: { create: vi.fn(), reply: msgReplyMock } },
+      },
+    } as any);
+
+    const chartReply = [
+      "按月变更分布：",
+      "```vchart",
+      JSON.stringify({
+        type: "bar",
+        data: [{ id: "d", values: [{ month: "2026-07", count: 141 }] }],
+        xField: "month",
+        yField: "count",
+      }),
+      "```",
+    ].join("\n");
+
+    try {
+      evaluateFeishuReplyPayloadSending(
+        { kind: "final", channel: "feishu", sessionKey: sk, payload: { text: chartReply } },
+        { channelId: "feishu", accountId: "bill-sentinel", conversationId: "chat:oc_chart_fb", sessionKey: sk },
+      );
+      const res = await feishuOutbound.sendText!({
+        cfg: prodCfg,
+        to: "chat:oc_chart_fb",
+        text: chartReply,
+        accountId: "bill-sentinel",
+        threadId: "omt_chart_1",
+      });
+
+      expect(res.messageId).toBe("om_card_chart_fb_1");
+      expect(cardUpdateMock).toHaveBeenCalledTimes(2);
+      expect((cardUpdateMock.mock.calls[0][0] as any).data.sequence).toBe(21);
+      expect((cardUpdateMock.mock.calls[1][0] as any).data.sequence).toBe(22);
+      expect((cardUpdateMock.mock.calls[0][0] as any).data.card.data).toContain('"tag":"chart"');
+      expect((cardUpdateMock.mock.calls[1][0] as any).data.card.data).not.toContain('"tag":"chart"');
+      expect(msgReplyMock).not.toHaveBeenCalled();
+
+      const store = new FeedbackStore({ databasePath: dbPath, cleanupEnabled: false });
+      try {
+        const seqRow = (store as any).db
+          .prepare("SELECT last_sequence FROM feedback_card_sequences WHERE turn_id = ?")
+          .get(chartTurnId);
+        expect(seqRow?.last_sequence).toBe(22);
+      } finally {
+        store.close();
+      }
+    } finally {
+      closeFeedbackStores();
+    }
+  });
+
+  it("Gap 2: finalizes card with explicit error when recovery fails, and preserves record if a second gateway shutdown interrupts recovery", async () => {
+    const sk = "agent:bill-sentinel:feishu:group:oc_err_rec:thread:omt_err_1";
+    saveRestartRecoveryCard({
+      sessionKey: sk,
+      accountId: "bill-sentinel",
+      chatId: "oc_err_rec",
+      threadId: "omt_err_1",
+      replyInThread: true,
+      cardId: "card_err_rec_1",
+      cardMessageId: "om_card_err_rec_1",
+      sequence: 7,
+      resolvedFooter: { status: true, elapsed: true, sessionId: true },
+      sessionId: "sess-err-rec",
+      createdAt: Date.now() - 90_000,
+      abortedAt: Date.now() - 20_000,
+    });
+
+    const cardUpdateMock = vi.fn(async () => ({ code: 0, msg: "success" }));
+    vi.spyOn(LarkClient, "fromCfg").mockReturnValue({
+      sdk: {
+        cardkit: { v1: { card: { update: cardUpdateMock } } },
+      },
+    } as any);
+
+    // During a second gateway shutdown, do NOT consume or mark the recovery card as failed
+    markGatewayStopping();
+    const skipped = await finalizeRestartRecoveryFailure({
+      sessionKey: sk,
+      runId: "run-err-1",
+      error: "AbortError: gateway shutting down",
+      cfg: dummyCfg,
+    });
+    expect(skipped).toBe(false);
+    expect(cardUpdateMock).not.toHaveBeenCalled();
+    expect(findRestartRecoveryCard({ sessionKey: sk })).toBeDefined();
+
+    // Reset stopping flag -> genuine recovery failure updates card in place with isError and consumes record
+    _resetRestartCardRecoveryForTesting(storeFile);
+    const finalized = await finalizeRestartRecoveryFailure({
+      sessionKey: sk,
+      runId: "run-err-1",
+      error: "Upstream model timeout after 60s",
+      cfg: dummyCfg,
+    });
+    expect(finalized).toBe(true);
+    expect(cardUpdateMock).toHaveBeenCalledTimes(1);
+    expect((cardUpdateMock.mock.calls[0][0] as any).data.sequence).toBe(8);
+    const errCardStr = (cardUpdateMock.mock.calls[0][0] as any).data.card.data;
+    expect(errCardStr).toContain("服务重启后的自动恢复排查失败");
+    expect(errCardStr).toContain("Upstream model timeout after 60s");
+    expect(errCardStr).toContain("出错");
+    expect(findRestartRecoveryCard({ sessionKey: sk })).toBeUndefined();
   });
 });
 

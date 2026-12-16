@@ -23,6 +23,7 @@ import { getLarkAccount } from '../../core/accounts';
 import { type FeishuMessageInfo, getMessageFeishu } from '../shared/message-lookup';
 import { getChatTypeFeishu, isThreadCapableGroup } from '../../core/chat-info-cache';
 import { larkLogger } from '../../core/lark-logger';
+import { isFeedbackOwnedReaction } from '../../feedback/handler';
 import { resolveUserName } from './user-name-cache';
 import { dispatchToAgent } from './dispatch';
 import { resolveFeishuGroupConfig, resolveFeishuOrdinaryGroupTopicReply, resolveFeishuTopicId } from './policy';
@@ -124,6 +125,17 @@ export async function resolveReactionContext(params: {
   if ((reactionMode === 'own' && !isBotMessage) || (reactionMode === 'all' && isOtherBotMessage)) {
     log(
       `feishu[${accountId}]: reaction on ${isOtherBotMessage ? 'other bot' : 'non-bot'} message ${messageId}, skipping`,
+    );
+    return null;
+  }
+
+  // Defense-in-depth: when footer feedback is enabled, thumbs-up and other
+  // feedback-owned reactions on this bot's own messages are owned by the
+  // feedback subsystem and must not trigger a synthetic AI turn (even in "all"
+  // mode or for legacy/unregistered bot cards).
+  if (isBotMessage && isFeedbackOwnedReaction(cfg, accountId, emojiType)) {
+    log(
+      `feishu[${accountId}]: ignoring feedback-owned reaction ${emojiType} on bot message ${messageId} while footer feedback is enabled`,
     );
     return null;
   }

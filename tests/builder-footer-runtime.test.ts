@@ -97,6 +97,25 @@ describe('formatFooterRuntimeSegments', () => {
 
     expect(bgPending.primaryZh).toEqual(['后台执行中', '耗时 2m 11s']);
     expect(bgPending.primaryEn).toEqual(['Running in background', 'Elapsed 2m 11s']);
+
+    const restartInterrupted = formatFooterRuntimeSegments({
+      footer: { status: true, elapsed: true },
+      elapsedMs: 1_149_000,
+      isRestartInterrupted: true,
+      isAborted: true,
+    });
+
+    expect(restartInterrupted.primaryZh).toEqual(['服务重启中（待自动恢复）', '耗时 19m 9s']);
+    expect(restartInterrupted.primaryEn).toEqual(['Restarting (auto-resume queued)', 'Elapsed 19m 9s']);
+
+    const restartResuming = formatFooterRuntimeSegments({
+      footer: { status: true, elapsed: true },
+      elapsedMs: 1_210_000,
+      isRestartResuming: true,
+    });
+
+    expect(restartResuming.primaryZh).toEqual(['重启恢复排查中', '耗时 20m 10s']);
+    expect(restartResuming.primaryEn).toEqual(['Resuming after restart', 'Elapsed 20m 10s']);
   });
 
   it('omits /0 cacheWrite suffix when cacheWrite is 0 (Gemini/OpenAI/Ark usage)', () => {
