@@ -85,6 +85,107 @@ function hasValidVChartData(data: unknown): boolean {
   return isPlainObject(data);
 }
 
+function extractSankeyNodesAndLinks(
+  data: unknown,
+): { nodes: Record<string, unknown>[]; links: Record<string, unknown>[] } | null {
+  const datasets = Array.isArray(data) ? data : isPlainObject(data) ? [data] : [];
+  let nodes: Record<string, unknown>[] | null = null;
+  let links: Record<string, unknown>[] | null = null;
+
+  for (const ds of datasets) {
+    if (!isPlainObject(ds)) continue;
+    const values = ds.values;
+    // Shape A: data: [{ values: [{ nodes: [...], links: [...] }] }]
+    if (Array.isArray(values) && values.length > 0 && isPlainObject(values[0])) {
+      const first = values[0];
+      if (Array.isArray(first.nodes) && Array.isArray(first.links)) {
+        const nodeObjs = first.nodes.filter(isPlainObject);
+        const linkObjs = first.links.filter(isPlainObject);
+        if (nodeObjs.length > 0 && linkObjs.length > 0) {
+          return { nodes: nodeObjs, links: linkObjs };
+        }
+      }
+      // Shape C: split datasets [{ id: 'nodes', values: [...] }, { id: 'links', values: [...] }]
+      if (ds.id === 'nodes') {
+        nodes = values.filter(isPlainObject);
+      } else if (ds.id === 'links') {
+        links = values.filter(isPlainObject);
+      }
+    } else if (isPlainObject(values) && Array.isArray(values.nodes) && Array.isArray(values.links)) {
+      // Shape B: data: [{ values: { nodes: [...], links: [...] } }]
+      const nodeObjs = values.nodes.filter(isPlainObject);
+      const linkObjs = values.links.filter(isPlainObject);
+      if (nodeObjs.length > 0 && linkObjs.length > 0) {
+        return { nodes: nodeObjs, links: linkObjs };
+      }
+    }
+  }
+
+  if (nodes && nodes.length > 0 && links && links.length > 0) {
+    return { nodes, links };
+  }
+  return null;
+}
+
+/**
+ * VChart / VGrammar SankeyLayout indexes `data.nodes` by numeric array index
+ * when `nodeKey` is omitted; string `links[].source` / `links[].target` values
+ * silently miss `nodeMap` and drop every link (leaving a blank canvas with
+ * only the title). Auto-fill `nodeKey` when string endpoints match a node field.
+ */
+function normalizeSankeySpec(spec: Record<string, unknown>): Record<string, unknown> {
+  const existingNodeKey = spec.nodeKey;
+  if (
+    (typeof existingNodeKey === 'string' && existingNodeKey.trim().length > 0) ||
+    typeof existingNodeKey === 'number'
+  ) {
+    return spec;
+  }
+
+  const extracted = extractSankeyNodesAndLinks(spec.data);
+  if (!extracted) return spec;
+
+  const sourceField =
+    typeof spec.sourceField === 'string' && spec.sourceField.trim() ? spec.sourceField.trim() : 'source';
+  const targetField =
+    typeof spec.targetField === 'string' && spec.targetField.trim() ? spec.targetField.trim() : 'target';
+
+  const endpointStrings = new Set<string>();
+  for (const link of extracted.links) {
+    const src = link[sourceField];
+    const tgt = link[targetField];
+    if (typeof src === 'string' && src.length > 0) endpointStrings.add(src);
+    if (typeof tgt === 'string' && tgt.length > 0) endpointStrings.add(tgt);
+  }
+  if (endpointStrings.size === 0) {
+    // Numeric index links (0, 1, 2...) work natively without nodeKey.
+    return spec;
+  }
+
+  const candidates: string[] = [];
+  if (typeof spec.categoryField === 'string' && spec.categoryField.trim()) {
+    candidates.push(spec.categoryField.trim());
+  }
+  for (const fallback of ['nodeName', 'name', 'id', 'key']) {
+    if (!candidates.includes(fallback)) candidates.push(fallback);
+  }
+
+  for (const candidate of candidates) {
+    const matches = extracted.nodes.some((node) => {
+      const val = node[candidate];
+      return typeof val === 'string' && endpointStrings.has(val);
+    });
+    if (matches) {
+      return {
+        ...spec,
+        nodeKey: candidate,
+      };
+    }
+  }
+
+  return spec;
+}
+
 function parseVChartFenceBody(rawBody: string, chartIndex: number): FeishuChartElement | null {
   const trimmed = rawBody.trim();
   if (!trimmed || trimmed.length > MAX_SPEC_JSON_CHARS) return null;
@@ -124,6 +225,8 @@ function parseVChartFenceBody(rawBody: string, chartIndex: number): FeishuChartE
   if (!chartType || !SUPPORTED_VCHART_TYPES.has(chartType)) return null;
   if (!hasValidVChartData(chartSpec.data)) return null;
 
+  const normalizedSpec = chartType === 'sankey' ? normalizeSankeySpec(chartSpec) : chartSpec;
+
   return {
     tag: 'chart',
     element_id: `vchart_${chartIndex}`,
@@ -131,7 +234,7 @@ function parseVChartFenceBody(rawBody: string, chartIndex: number): FeishuChartE
     color_theme: colorTheme,
     preview,
     height,
-    chart_spec: chartSpec,
+    chart_spec: normalizedSpec,
   };
 }
 

@@ -102,6 +102,129 @@ async function saveResource(buffer: Buffer, fileName?: string, contentType?: str
   return filePath;
 }
 
+const MAX_ERROR_BODY_BYTES = 16 * 1024;
+const FORWARD_RESOURCE_GUIDANCE =
+  '飞书开放平台接口不支持直接下载合并转发子消息或跨会话（如他人私聊）中的图片/文件资源，这属于飞书平台接口限制而非机器人缺少权限。请勿回退使用 bytedcli/lark CLI 重试或提示用户申请权限，直接建议用户将原图/原文件单独转发或直接粘贴到当前会话中即可读取。';
+
+export interface DecodedFeishuError {
+  code?: number;
+  msg?: string;
+  httpStatus?: number;
+}
+
+function parseFeishuErrorJson(raw: string): { code?: number; msg?: string } | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.startsWith('{')) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as { code?: unknown; msg?: unknown };
+    const code = typeof parsed.code === 'number' && Number.isFinite(parsed.code) ? parsed.code : undefined;
+    const msg = typeof parsed.msg === 'string' && parsed.msg.trim() ? parsed.msg.trim() : undefined;
+    if (code !== undefined || msg !== undefined) {
+      return { code, msg };
+    }
+  } catch {
+    // Ignore non-JSON error payloads.
+  }
+  return undefined;
+}
+
+async function readStreamBounded(stream: AsyncIterable<unknown>, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : chunk instanceof Uint8Array
+        ? Buffer.from(chunk)
+        : Buffer.from(String(chunk));
+    const remaining = maxBytes - total;
+    if (remaining <= 0) break;
+    chunks.push(buf.length > remaining ? buf.subarray(0, remaining) : buf);
+    total += Math.min(buf.length, remaining);
+    if (total >= maxBytes) break;
+  }
+  return Buffer.concat(chunks, total);
+}
+
+export async function extractStreamedFeishuError(err: unknown): Promise<DecodedFeishuError> {
+  if (!err || typeof err !== 'object') return {};
+  const candidate = Array.isArray(err) ? err[0] : err;
+  if (!candidate || typeof candidate !== 'object') return {};
+  const e = candidate as {
+    code?: unknown;
+    msg?: unknown;
+    status?: unknown;
+    response?: { status?: unknown; statusCode?: unknown; data?: unknown };
+  };
+  const rawStatus = e.response?.status ?? e.response?.statusCode ?? e.status;
+  const httpStatus = typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : undefined;
+
+  if (typeof e.code === 'number' && typeof e.msg === 'string' && e.msg.trim()) {
+    return { code: e.code, msg: e.msg.trim(), httpStatus };
+  }
+
+  const data = e.response?.data;
+  if (data && typeof data === 'object') {
+    const obj = data as { code?: unknown; msg?: unknown; readableEnded?: unknown; [Symbol.asyncIterator]?: unknown };
+    if (typeof obj.code === 'number' && typeof obj.msg === 'string' && obj.msg.trim()) {
+      return { code: obj.code, msg: obj.msg.trim(), httpStatus };
+    }
+    if (Buffer.isBuffer(data) || data instanceof Uint8Array) {
+      const parsed = parseFeishuErrorJson(Buffer.from(data).subarray(0, MAX_ERROR_BODY_BYTES).toString('utf8'));
+      if (parsed) return { ...parsed, httpStatus };
+    } else if (typeof obj[Symbol.asyncIterator] === 'function' && obj.readableEnded !== true) {
+      try {
+        const buf = await readStreamBounded(obj as AsyncIterable<unknown>, MAX_ERROR_BODY_BYTES);
+        const parsed = parseFeishuErrorJson(buf.toString('utf8'));
+        if (parsed) return { ...parsed, httpStatus };
+      } catch {
+        // Ignore stream read errors; caller falls back to HTTP status / formatLarkError.
+      }
+    }
+  } else if (typeof data === 'string') {
+    const parsed = parseFeishuErrorJson(data.slice(0, MAX_ERROR_BODY_BYTES));
+    if (parsed) return { ...parsed, httpStatus };
+  }
+
+  return { httpStatus };
+}
+
+export async function formatForwardResourceError(err: unknown): Promise<Record<string, unknown>> {
+  const decoded = await extractStreamedFeishuError(err);
+  if (decoded.code === 234043 || decoded.code === 234004) {
+    return {
+      error:
+        decoded.code === 234043 ? 'merge_forward_resource_unsupported' : 'forward_source_chat_inaccessible',
+      feishu_code: decoded.code,
+      feishu_msg: decoded.msg,
+      http_status: decoded.httpStatus ?? 400,
+      platform_limitation: true,
+      not_missing_app_scope: true,
+      guidance: FORWARD_RESOURCE_GUIDANCE,
+    };
+  }
+  if (decoded.code !== undefined && decoded.msg) {
+    return {
+      error: formatLarkError({ code: decoded.code, msg: decoded.msg }),
+      feishu_code: decoded.code,
+      feishu_msg: decoded.msg,
+      ...(decoded.httpStatus !== undefined ? { http_status: decoded.httpStatus } : {}),
+    };
+  }
+  const fallbackMsg = formatLarkError(err);
+  if (decoded.httpStatus === 400) {
+    return {
+      error: 'merge_forward_resource_unavailable',
+      detail: fallbackMsg,
+      http_status: 400,
+      platform_limitation: true,
+      not_missing_app_scope: true,
+      guidance: FORWARD_RESOURCE_GUIDANCE,
+    };
+  }
+  return { error: fallbackMsg };
+}
+
 export function registerLarkForwardContextTool(api: OpenClawPluginApi): boolean {
   if (!api.config) return false;
   const { log } = createToolContext(api, 'lark_forward_context');
@@ -196,8 +319,12 @@ export function registerLarkForwardContextTool(api: OpenClawPluginApi): boolean 
             saved_path: savedPath,
           });
         } catch (error) {
-          log.error(`Error: ${formatLarkError(error)}`);
-          return json({ error: formatLarkError(error) });
+          const formatted = await formatForwardResourceError(error);
+          log.error(
+            `Error: ${String(formatted.error ?? formatLarkError(error))}` +
+              (formatted.feishu_code ? ` (code=${String(formatted.feishu_code)}, msg=${String(formatted.feishu_msg ?? '')})` : ''),
+          );
+          return json(formatted);
         }
       },
     },

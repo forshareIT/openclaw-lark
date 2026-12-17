@@ -149,6 +149,83 @@ describe("CardKit 2.0 VChart chart-elements", () => {
     expect(chartEls).toHaveLength(4);
     expect(stripVChartFencesForSummary(`说明\n\`\`\`vchart\n${SAMPLE_BAR_SPEC}\n\`\`\``)).toContain("[图表]");
   });
+
+  it("auto-populates nodeKey for sankey specs with string link endpoints while preserving explicit nodeKey and numeric indices", () => {
+    const sankeyMissingNodeKey = JSON.stringify({
+      type: "sankey",
+      data: [
+        {
+          id: "sankey_macro",
+          values: [
+            {
+              nodes: [{ nodeName: "收L1·视频架构" }, { nodeName: "收L2·视频中台" }],
+              links: [{ source: "收L1·视频架构", target: "收L2·视频中台", value: 32.9 }],
+            },
+          ],
+        },
+      ],
+      categoryField: "nodeName",
+      sourceField: "source",
+      targetField: "target",
+      valueField: "value",
+    });
+
+    const sankeySplitDatasets = JSON.stringify({
+      type: "sankey",
+      data: [
+        { id: "nodes", values: [{ id: "A" }, { id: "B" }] },
+        { id: "links", values: [{ from: "A", to: "B", val: 10 }] },
+      ],
+      sourceField: "from",
+      targetField: "to",
+      valueField: "val",
+    });
+
+    const sankeyNumericIndex = JSON.stringify({
+      type: "sankey",
+      data: [
+        {
+          values: {
+            nodes: [{ nodeName: "A" }, { nodeName: "B" }],
+            links: [{ source: 0, target: 1, value: 10 }],
+          },
+        },
+      ],
+      categoryField: "nodeName",
+      valueField: "value",
+    });
+
+    const sankeyExplicitKey = JSON.stringify({
+      type: "sankey",
+      nodeKey: "customId",
+      data: [
+        {
+          values: [
+            {
+              nodes: [{ customId: "n1", label: "A" }, { customId: "n2", label: "B" }],
+              links: [{ source: "n1", target: "n2", value: 5 }],
+            },
+          ],
+        },
+      ],
+      categoryField: "label",
+      valueField: "value",
+    });
+
+    const md = [
+      `\`\`\`vchart\n${sankeyMissingNodeKey}\n\`\`\``,
+      `\`\`\`vchart\n${sankeySplitDatasets}\n\`\`\``,
+      `\`\`\`vchart\n${sankeyNumericIndex}\n\`\`\``,
+      `\`\`\`vchart\n${sankeyExplicitKey}\n\`\`\``,
+    ].join("\n\n");
+
+    const chartEls = buildMarkdownAndChartElements(md).filter((el) => el.tag === "chart");
+    expect(chartEls).toHaveLength(4);
+    expect(chartEls[0]!.chart_spec.nodeKey).toBe("nodeName");
+    expect(chartEls[1]!.chart_spec.nodeKey).toBe("id");
+    expect(chartEls[2]!.chart_spec.nodeKey).toBeUndefined();
+    expect(chartEls[3]!.chart_spec.nodeKey).toBe("customId");
+  });
 });
 
 describe("Buffered block MEDIA: candidate retention & chart fallback", () => {
