@@ -226,6 +226,34 @@ describe("CardKit 2.0 VChart chart-elements", () => {
     expect(chartEls[2]!.chart_spec.nodeKey).toBeUndefined();
     expect(chartEls[3]!.chart_spec.nodeKey).toBe("customId");
   });
+
+  it("degrades blank-rendering charts cleanly into Markdown tables when render validator fails", () => {
+    const brokenBar = JSON.stringify({
+      type: "bar",
+      title: { visible: true, text: "成本对比" },
+      data: [{ values: [{ month: "2026-10", cost: 12.3 }, { month: "2026-11", cost: 15.8 }] }],
+      xField: "month",
+      yField: "wrong_field",
+    });
+    const md = `### 摘要\n\n\`\`\`vchart\n${brokenBar}\n\`\`\`\n\n结尾说明`;
+
+    const els = buildMarkdownAndChartElements(md, {
+      validateSpec: () => ({
+        available: true,
+        ok: false,
+        renderedPrimitives: 0,
+        issues: ["chart rendered 0 visible data primitives (blank canvas)"],
+      }),
+    });
+
+    expect(els.filter((el) => el.tag === "chart")).toHaveLength(0);
+    expect(els).toHaveLength(1);
+    const content = (els[0] as { content: string }).content;
+    expect(content).toContain("**成本对比**");
+    expect(content).toContain("| month | cost |");
+    expect(content).toContain("2026-11");
+    expect(content).not.toContain('"wrong_field"');
+  });
 });
 
 describe("Buffered block MEDIA: candidate retention & chart fallback", () => {

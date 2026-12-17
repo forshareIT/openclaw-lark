@@ -10,7 +10,13 @@
  * blocks so a malformed LLM spec never drops or breaks a reply.
  */
 
+import { createRequire } from 'node:module';
+import * as fs from 'node:fs';
 import { optimizeMarkdownStyle } from './markdown-style.js';
+
+const DEFAULT_VCHART_MODULE_PATH = '/opt/tiger/image-deps/vchart/node_modules/@visactor/vchart';
+const MAX_FALLBACK_TABLE_ROWS = 15;
+const MAX_FALLBACK_TABLE_COLS = 6;
 
 const MAX_CHARTS_PER_CARD = 4;
 const MAX_SPEC_JSON_CHARS = 32_768;
@@ -186,7 +192,288 @@ function normalizeSankeySpec(spec: Record<string, unknown>): Record<string, unkn
   return spec;
 }
 
-function parseVChartFenceBody(rawBody: string, chartIndex: number): FeishuChartElement | null {
+export interface VChartRenderCheckResult {
+  available: boolean;
+  ok: boolean;
+  renderedPrimitives?: number;
+  issues?: string[];
+}
+
+export type VChartSpecValidator = (spec: Record<string, unknown>) => VChartRenderCheckResult;
+
+interface CachedVChartEngine {
+  loaded: boolean;
+  VChartCtor: (new (spec: unknown, options: Record<string, unknown>) => {
+    renderSync: () => void;
+    getChart: () => { getAllSeries?: () => Array<{ type?: string; getMarks?: () => Array<{ name?: string; type?: string; getProduct?: () => { elements?: unknown[] } | null }> }> } | null;
+    release: () => void;
+  }) | null;
+}
+
+const cachedEngine: CachedVChartEngine = { loaded: false, VChartCtor: null };
+
+function loadVChartCtor(): CachedVChartEngine['VChartCtor'] {
+  if (cachedEngine.loaded) return cachedEngine.VChartCtor;
+  cachedEngine.loaded = true;
+  const candidate = (process.env.OPENCLAW_VCHART_MODULE_PATH || DEFAULT_VCHART_MODULE_PATH).trim();
+  if (!candidate || !fs.existsSync(candidate)) {
+    return null;
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req(candidate) as { VChart?: CachedVChartEngine['VChartCtor']; default?: CachedVChartEngine['VChartCtor'] };
+    cachedEngine.VChartCtor = mod?.VChart ?? mod?.default ?? null;
+  } catch {
+    cachedEngine.VChartCtor = null;
+  }
+  return cachedEngine.VChartCtor;
+}
+
+function createHeadlessStubCanvas(width = 600, height = 400): Record<string, unknown> {
+  const noop = () => undefined;
+  const ctx: Record<string, unknown> = {
+    canvas: null,
+    save: noop, restore: noop, scale: noop, rotate: noop, translate: noop,
+    transform: noop, setTransform: noop, resetTransform: noop,
+    beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop,
+    bezierCurveTo: noop, quadraticCurveTo: noop, arc: noop, arcTo: noop,
+    ellipse: noop, rect: noop, clip: noop, fill: noop, stroke: noop,
+    clearRect: noop, fillRect: noop, strokeRect: noop, fillText: noop, strokeText: noop,
+    measureText: (t: unknown) => ({ width: String(t ?? '').length * 7, actualBoundingBoxAscent: 10, actualBoundingBoxDescent: 3 }),
+    createLinearGradient: () => ({ addColorStop: noop }),
+    createRadialGradient: () => ({ addColorStop: noop }),
+    createPattern: () => ({}),
+    setLineDash: noop, getLineDash: () => [],
+    drawImage: noop, getImageData: () => ({ data: new Uint8ClampedArray(4) }), putImageData: noop,
+    isPointInPath: () => false, isPointInStroke: () => false,
+    font: '12px sans-serif', fillStyle: '#000', strokeStyle: '#000', lineWidth: 1, globalAlpha: 1,
+  };
+  const canvas: Record<string, unknown> = {
+    width,
+    height,
+    style: {},
+    getContext: () => ctx,
+    addEventListener: noop,
+    removeEventListener: noop,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width, height, right: width, bottom: height }),
+  };
+  ctx.canvas = canvas;
+  return canvas;
+}
+
+function isVRenderElementRendered(el: unknown): boolean {
+  const elem = el as { getGraphicItem?: () => unknown } | null;
+  const gi = (typeof elem?.getGraphicItem === 'function' ? elem.getGraphicItem() : el) as {
+    type?: string;
+    attribute?: Record<string, unknown>;
+    AABBBounds?: { x1?: number; y1?: number; x2?: number; y2?: number };
+  } | null;
+  if (!gi) return false;
+  const a = gi.attribute ?? {};
+  if (a.visible === false || (a.fillOpacity === 0 && a.strokeOpacity === 0)) return false;
+  if (gi.type === 'arc') {
+    const startAngle = typeof a.startAngle === 'number' ? a.startAngle : 0;
+    const endAngle = typeof a.endAngle === 'number' ? a.endAngle : 0;
+    const outerRadius = typeof a.outerRadius === 'number' ? a.outerRadius : 0;
+    const innerRadius = typeof a.innerRadius === 'number' ? a.innerRadius : 0;
+    const da = Math.abs(endAngle - startAngle);
+    const dr = Math.abs(outerRadius - innerRadius);
+    return Number.isFinite(da) && da > 1e-6 && Number.isFinite(dr) && dr > 0;
+  }
+  if (gi.type === 'line' || gi.type === 'area') {
+    const pts = Array.isArray(a.points) ? a.points : [];
+    const segs = Array.isArray(a.segments) ? a.segments : [];
+    const allPts = pts.length > 0 ? pts : segs.flatMap((s: unknown) => (isPlainObject(s) && Array.isArray(s.points) ? s.points : []));
+    return allPts.some((p: unknown) => isPlainObject(p) && p.defined !== false && typeof p.x === 'number' && Number.isFinite(p.x) && typeof p.y === 'number' && Number.isFinite(p.y));
+  }
+  if (gi.type === 'symbol') {
+    return typeof a.x === 'number' && Number.isFinite(a.x) && typeof a.y === 'number' && Number.isFinite(a.y);
+  }
+  if (gi.type === 'rect') {
+    const w = typeof a.width === 'number'
+      ? Math.abs(a.width)
+      : (typeof a.x1 === 'number' && typeof a.x === 'number' ? Math.abs(a.x1 - a.x) : Number.NaN);
+    const h = typeof a.height === 'number'
+      ? Math.abs(a.height)
+      : (typeof a.y1 === 'number' && typeof a.y === 'number' ? Math.abs(a.y1 - a.y) : Number.NaN);
+    return Number.isFinite(w) && Number.isFinite(h) && (w > 0 || h > 0);
+  }
+  const b = gi.AABBBounds;
+  if (
+    !b ||
+    typeof b.x1 !== 'number' || !Number.isFinite(b.x1) ||
+    typeof b.y1 !== 'number' || !Number.isFinite(b.y1) ||
+    typeof b.x2 !== 'number' || !Number.isFinite(b.x2) ||
+    typeof b.y2 !== 'number' || !Number.isFinite(b.y2)
+  ) {
+    return false;
+  }
+  return Math.abs(b.x2 - b.x1) > 0 || Math.abs(b.y2 - b.y1) > 0;
+}
+
+/**
+ * Dry-render a VChart spec headlessly with the container's bundled VChart 1.x
+ * runtime (when installed) to catch specs that would render a blank canvas in
+ * Feishu CardKit without maintaining per-chart-type schema rules.
+ */
+export function validateVChartSpecWithEngine(spec: Record<string, unknown>): VChartRenderCheckResult {
+  const VChartCtor = loadVChartCtor();
+  if (!VChartCtor) {
+    return { available: false, ok: true };
+  }
+  const errors: string[] = [];
+  let instance: ReturnType<typeof loadVChartCtor> extends (new (...args: any[]) => infer T) | null ? T | null : never = null;
+  try {
+    const canvas = createHeadlessStubCanvas(600, 400);
+    instance = new VChartCtor(spec, {
+      mode: 'node',
+      modeParams: {
+        createCanvas: () => canvas,
+        createImageData: () => ({ data: new Uint8ClampedArray(4) }),
+      },
+      renderCanvas: canvas,
+      dpr: 1,
+      animation: false,
+      interactive: false,
+      onError: (...args: unknown[]) => {
+        errors.push(args.map((a) => String(a)).join(' '));
+      },
+    });
+    instance.renderSync();
+    const chart = instance.getChart();
+    if (!chart) {
+      return { available: true, ok: false, renderedPrimitives: 0, issues: ['no_chart_instance', ...errors] };
+    }
+    let totalRendered = 0;
+    let sankeyRenderedLinks = 0;
+    let sawSankeyLinkMark = false;
+    const ignoredMarks = new Set(['root', 'label', 'totalLabel', 'stackLabel', 'leaderLine']);
+    for (const s of chart.getAllSeries?.() ?? []) {
+      for (const m of s.getMarks?.() ?? []) {
+        const mName = String(m.name ?? '');
+        const mType = String(m.type ?? '');
+        if (ignoredMarks.has(mName) || mName.startsWith('seriesGroup') || mType === 'text' || mType === 'group') {
+          continue;
+        }
+        const prod = m.getProduct?.();
+        const elems = Array.isArray(prod?.elements) ? prod.elements : [];
+        const rendered = elems.filter(isVRenderElementRendered).length;
+        totalRendered += rendered;
+        if (s.type === 'sankey' && mName === 'link') {
+          sawSankeyLinkMark = true;
+          sankeyRenderedLinks += rendered;
+        }
+      }
+    }
+    const issues = [...errors];
+    if (totalRendered === 0) {
+      issues.push('chart rendered 0 visible data primitives (blank canvas)');
+    }
+    if (spec.type === 'sankey' && sawSankeyLinkMark && sankeyRenderedLinks === 0) {
+      issues.push('sankey rendered 0 visible links');
+    }
+    return {
+      available: true,
+      ok: issues.length === 0,
+      renderedPrimitives: totalRendered,
+      issues,
+    };
+  } catch (err) {
+    return {
+      available: true,
+      ok: false,
+      renderedPrimitives: 0,
+      issues: [err instanceof Error ? err.message : String(err), ...errors],
+    };
+  } finally {
+    try {
+      instance?.release();
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+}
+
+function escapeTableCell(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  return String(val).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+}
+
+function extractChartTitle(spec: Record<string, unknown>): string {
+  if (typeof spec.title === 'string' && spec.title.trim()) return spec.title.trim();
+  if (isPlainObject(spec.title) && typeof spec.title.text === 'string' && spec.title.text.trim()) {
+    return spec.title.text.trim();
+  }
+  return '';
+}
+
+function buildMarkdownTable(headers: string[], rows: string[][], totalCount: number): string {
+  const head = `| ${headers.map(escapeTableCell).join(' | ')} |`;
+  const sep = `| ${headers.map(() => '---').join(' | ')} |`;
+  const body = rows.map((r) => `| ${r.map(escapeTableCell).join(' | ')} |`).join('\n');
+  const suffix = totalCount > rows.length ? `\n\n*（仅展示前 ${rows.length} 条，共 ${totalCount} 条数据）*` : '';
+  return `${head}\n${sep}\n${body}${suffix}`;
+}
+
+/**
+ * Convert a chart spec that failed headless render validation into a compact
+ * Markdown table so the user never receives a blank chart canvas or raw JSON.
+ */
+export function formatChartFallbackMarkdown(spec: Record<string, unknown>): string {
+  const title = extractChartTitle(spec);
+  const heading = title ? `**${title}**\n\n` : '';
+
+  if (spec.type === 'sankey') {
+    const extracted = extractSankeyNodesAndLinks(spec.data);
+    if (extracted && extracted.links.length > 0) {
+      const srcField = typeof spec.sourceField === 'string' && spec.sourceField.trim() ? spec.sourceField.trim() : 'source';
+      const tgtField = typeof spec.targetField === 'string' && spec.targetField.trim() ? spec.targetField.trim() : 'target';
+      const valField = typeof spec.valueField === 'string' && spec.valueField.trim() ? spec.valueField.trim() : 'value';
+      const sorted = [...extracted.links].sort((a, b) => Number(b[valField] ?? 0) - Number(a[valField] ?? 0));
+      const rows = sorted.slice(0, MAX_FALLBACK_TABLE_ROWS).map((link) => [
+        String(link[srcField] ?? ''),
+        String(link[tgtField] ?? ''),
+        String(link[valField] ?? ''),
+      ]);
+      return `${heading}${buildMarkdownTable(['来源', '去向', '数值'], rows, sorted.length)}`;
+    }
+  }
+
+  const datasets = Array.isArray(spec.data) ? spec.data : isPlainObject(spec.data) ? [spec.data] : [];
+  for (const ds of datasets) {
+    if (!isPlainObject(ds) || !Array.isArray(ds.values)) continue;
+    const objs = ds.values.filter(isPlainObject);
+    if (objs.length === 0) continue;
+    const cols: string[] = [];
+    for (const row of objs.slice(0, MAX_FALLBACK_TABLE_ROWS)) {
+      for (const key of Object.keys(row)) {
+        if (!cols.includes(key) && cols.length < MAX_FALLBACK_TABLE_COLS) {
+          const val = row[key];
+          if (val === null || val === undefined || typeof val !== 'object') {
+            cols.push(key);
+          }
+        }
+      }
+    }
+    if (cols.length > 0) {
+      const rows = objs.slice(0, MAX_FALLBACK_TABLE_ROWS).map((row) => cols.map((col) => String(row[col] ?? '')));
+      return `${heading}${buildMarkdownTable(cols, rows, objs.length)}`;
+    }
+  }
+
+  return title ? `**${title}**（暂无可展示图表数据）` : '（图表数据为空，已省略空白画布）';
+}
+
+type ParseVChartOutcome =
+  | { kind: 'chart'; element: FeishuChartElement }
+  | { kind: 'fallback'; markdown: string }
+  | null;
+
+function parseVChartFenceBody(
+  rawBody: string,
+  chartIndex: number,
+  validateSpec?: VChartSpecValidator | null,
+): ParseVChartOutcome {
   const trimmed = rawBody.trim();
   if (!trimmed || trimmed.length > MAX_SPEC_JSON_CHARS) return null;
 
@@ -227,14 +514,27 @@ function parseVChartFenceBody(rawBody: string, chartIndex: number): FeishuChartE
 
   const normalizedSpec = chartType === 'sankey' ? normalizeSankeySpec(chartSpec) : chartSpec;
 
+  if (validateSpec !== null) {
+    const check = (validateSpec ?? validateVChartSpecWithEngine)(normalizedSpec);
+    if (check.available && !check.ok) {
+      return {
+        kind: 'fallback',
+        markdown: formatChartFallbackMarkdown(normalizedSpec),
+      };
+    }
+  }
+
   return {
-    tag: 'chart',
-    element_id: `vchart_${chartIndex}`,
-    aspect_ratio: aspectRatio,
-    color_theme: colorTheme,
-    preview,
-    height,
-    chart_spec: normalizedSpec,
+    kind: 'chart',
+    element: {
+      tag: 'chart',
+      element_id: `vchart_${chartIndex}`,
+      aspect_ratio: aspectRatio,
+      color_theme: colorTheme,
+      preview,
+      height,
+      chart_spec: normalizedSpec,
+    },
   };
 }
 
@@ -244,11 +544,15 @@ interface ParsedSegment {
   element?: FeishuChartElement;
 }
 
-function parseMarkdownWithVCharts(text: string): { segments: ParsedSegment[]; chartCount: number } {
+function parseMarkdownWithVCharts(
+  text: string,
+  validateSpec?: VChartSpecValidator | null,
+): { segments: ParsedSegment[]; chartCount: number; fallbackCount: number } {
   const lines = text.split('\n');
   const segments: ParsedSegment[] = [];
   let mdLines: string[] = [];
   let chartCount = 0;
+  let fallbackCount = 0;
 
   let inOtherFence = false;
   let otherFenceChar = '';
@@ -284,14 +588,20 @@ function parseMarkdownWithVCharts(text: string): { segments: ParsedSegment[]; ch
 
       if (closeIdx !== -1) {
         const body = lines.slice(i + 1, closeIdx).join('\n');
-        const chartElement = parseVChartFenceBody(body, chartCount);
-        if (chartElement) {
+        const outcome = parseVChartFenceBody(body, chartCount, validateSpec);
+        if (outcome?.kind === 'chart') {
           if (mdLines.length > 0) {
             segments.push({ kind: 'markdown', text: mdLines.join('\n') });
             mdLines = [];
           }
-          segments.push({ kind: 'chart', element: chartElement });
+          segments.push({ kind: 'chart', element: outcome.element });
           chartCount += 1;
+          i = closeIdx + 1;
+          continue;
+        }
+        if (outcome?.kind === 'fallback') {
+          mdLines.push('', outcome.markdown, '');
+          fallbackCount += 1;
           i = closeIdx + 1;
           continue;
         }
@@ -320,7 +630,7 @@ function parseMarkdownWithVCharts(text: string): { segments: ParsedSegment[]; ch
     segments.push({ kind: 'markdown', text: mdLines.join('\n') });
   }
 
-  return { segments, chartCount };
+  return { segments, chartCount, fallbackCount };
 }
 
 /**
@@ -332,6 +642,7 @@ export function buildMarkdownAndChartElements(
   options: {
     disableCharts?: boolean;
     optimizeMarkdown?: (input: string) => string;
+    validateSpec?: VChartSpecValidator | null;
   } = {},
 ): FeishuBodyElement[] {
   const optimize = options.optimizeMarkdown ?? ((s: string) => optimizeMarkdownStyle(s));
@@ -344,8 +655,8 @@ export function buildMarkdownAndChartElements(
     ];
   }
 
-  const { segments, chartCount } = parseMarkdownWithVCharts(text);
-  if (chartCount === 0) {
+  const { segments, chartCount, fallbackCount } = parseMarkdownWithVCharts(text, options.validateSpec);
+  if (chartCount === 0 && fallbackCount === 0) {
     return [
       {
         tag: 'markdown',
@@ -381,7 +692,7 @@ export function buildMarkdownAndChartElements(
  */
 export function stripVChartFencesForSummary(text: string): string {
   if (!/```+\s*(?:vchart|feishu-chart)\b/i.test(text)) return text;
-  const { segments, chartCount } = parseMarkdownWithVCharts(text);
+  const { segments, chartCount } = parseMarkdownWithVCharts(text, null);
   if (chartCount === 0) return text;
   return segments
     .map((seg) => (seg.kind === 'chart' ? '[图表]' : (seg.text ?? '')))

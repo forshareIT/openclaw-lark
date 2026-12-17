@@ -109,6 +109,8 @@ describe('Bill Sentinel bounded forward context', () => {
       not_missing_app_scope: true,
     });
     expect(String(res234043.guidance)).toContain('而非机器人缺少权限');
+    expect(String(res234043.guidance)).toContain('拉入其他群');
+    expect(String(res234043.user_hint)).toContain('合并转发记录内部');
 
     const buf234004 = Buffer.from(JSON.stringify({ code: 234004, msg: 'App not in chat.' }), 'utf8');
     const res234004 = await formatForwardResourceError({
@@ -121,6 +123,8 @@ describe('Bill Sentinel bounded forward context', () => {
       platform_limitation: true,
       not_missing_app_scope: true,
     });
+    expect(String(res234004.guidance)).toContain('不要提示用户申请权限或将机器人拉入原群');
+    expect(String(res234004.user_hint)).toContain('单独转发到当前会话');
 
     const empty400 = await formatForwardResourceError({
       message: 'Request failed with status code 400',

@@ -103,8 +103,12 @@ async function saveResource(buffer: Buffer, fileName?: string, contentType?: str
 }
 
 const MAX_ERROR_BODY_BYTES = 16 * 1024;
-const FORWARD_RESOURCE_GUIDANCE =
-  '飞书开放平台接口不支持直接下载合并转发子消息或跨会话（如他人私聊）中的图片/文件资源，这属于飞书平台接口限制而非机器人缺少权限。请勿回退使用 bytedcli/lark CLI 重试或提示用户申请权限，直接建议用户将原图/原文件单独转发或直接粘贴到当前会话中即可读取。';
+const FORWARD_MERGE_RESOURCE_GUIDANCE =
+  '受飞书开放平台接口限制，机器人无法直接下载合并转发消息内部的图片或文件（转发记录中的文字对话已读取），这属于飞书平台接口限制而非机器人缺少权限。请勿回退使用 bytedcli/lark CLI 重试，也不要提示用户申请权限或将机器人拉入其他群；请在回复中简明告知用户该飞书平台限制，并引导用户将原图/原文件单独转发或直接粘贴到当前会话中即可读取。';
+const FORWARD_CROSS_CHAT_GUIDANCE =
+  '原图片/文件来自机器人未加入的私聊或其他群，受飞书平台会话隔离限制无法跨会话直接拉取（非机器人缺少权限）。请勿回退使用 bytedcli/lark CLI 重试，也不要提示用户申请权限或将机器人拉入原群（群访问受白名单管控）；请在回复中简明告知用户该飞书平台限制，并引导用户将原图/原文件单独转发或直接粘贴到当前会话中即可读取。';
+const FORWARD_GENERIC_RESOURCE_GUIDANCE =
+  '受飞书开放平台接口限制，机器人无法直接下载合并转发消息内部或跨会话（他人私聊/其他群）的图片或文件（非机器人缺少权限）。请勿回退使用 bytedcli/lark CLI 重试，也不要提示用户申请权限或将机器人拉入其他群；请在回复中简明告知用户该飞书平台限制，并引导用户将原图/原文件单独转发或直接粘贴到当前会话中即可读取。';
 
 export interface DecodedFeishuError {
   code?: number;
@@ -192,15 +196,18 @@ export async function extractStreamedFeishuError(err: unknown): Promise<DecodedF
 export async function formatForwardResourceError(err: unknown): Promise<Record<string, unknown>> {
   const decoded = await extractStreamedFeishuError(err);
   if (decoded.code === 234043 || decoded.code === 234004) {
+    const isMergeUnsupported = decoded.code === 234043;
     return {
-      error:
-        decoded.code === 234043 ? 'merge_forward_resource_unsupported' : 'forward_source_chat_inaccessible',
+      error: isMergeUnsupported ? 'merge_forward_resource_unsupported' : 'forward_source_chat_inaccessible',
       feishu_code: decoded.code,
       feishu_msg: decoded.msg,
       http_status: decoded.httpStatus ?? 400,
       platform_limitation: true,
       not_missing_app_scope: true,
-      guidance: FORWARD_RESOURCE_GUIDANCE,
+      user_hint: isMergeUnsupported
+        ? '已读取转发中的文字对话，但受飞书开放平台接口限制，机器人暂无法直接下载合并转发记录内部的图片/文件；请将原图或原文件直接粘贴或单独转发到当前会话中即可读取。'
+        : '原图片/文件来自机器人未加入的私聊或其他群，受飞书会话隔离限制无法跨会话拉取；请将原图或原文件直接粘贴或单独转发到当前会话中即可读取。',
+      guidance: isMergeUnsupported ? FORWARD_MERGE_RESOURCE_GUIDANCE : FORWARD_CROSS_CHAT_GUIDANCE,
     };
   }
   if (decoded.code !== undefined && decoded.msg) {
@@ -219,7 +226,9 @@ export async function formatForwardResourceError(err: unknown): Promise<Record<s
       http_status: 400,
       platform_limitation: true,
       not_missing_app_scope: true,
-      guidance: FORWARD_RESOURCE_GUIDANCE,
+      user_hint:
+        '受飞书开放平台接口限制，机器人暂无法直接下载合并转发记录内部或跨会话的图片/文件；请将原图或原文件直接粘贴或单独转发到当前会话中即可读取。',
+      guidance: FORWARD_GENERIC_RESOURCE_GUIDANCE,
     };
   }
   return { error: fallbackMsg };
