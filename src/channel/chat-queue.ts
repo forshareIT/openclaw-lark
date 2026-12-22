@@ -17,6 +17,7 @@ export interface ActiveDispatcherEntry {
   rootMessageId?: string;
   threadId?: string;
   requesterId?: string;
+  isQueuedFollowup?: boolean;
   suppressDelivery?: (reason: string) => void;
   abortCard: () => Promise<void>;
   abortController?: AbortController;
@@ -32,7 +33,7 @@ interface RecallScope {
 }
 
 const chatQueues = new Map<string, Promise<void>>();
-const activeDispatchers = new Map<string, ActiveDispatcherEntry>();
+const activeDispatchers = new Map<string, Set<ActiveDispatcherEntry>>();
 const recalledMessages = new Map<string, number>();
 const RECALL_TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_RECALL_TOMBSTONES = 50_000;
@@ -122,17 +123,40 @@ export function registerActiveDispatcher(key: string, entry: ActiveDispatcherEnt
     suppressAndAbort(entry);
     return false;
   }
-  activeDispatchers.set(key, entry);
+  let entries = activeDispatchers.get(key);
+  if (!entries) {
+    entries = new Set<ActiveDispatcherEntry>();
+    activeDispatchers.set(key, entries);
+  }
+  entries.add(entry);
   return true;
 }
 
 export function unregisterActiveDispatcher(key: string, entry?: ActiveDispatcherEntry): void {
-  if (entry && activeDispatchers.get(key) !== entry) return;
-  activeDispatchers.delete(key);
+  if (!entry) {
+    activeDispatchers.delete(key);
+    return;
+  }
+  const entries = activeDispatchers.get(key);
+  if (!entries) return;
+  entries.delete(entry);
+  if (entries.size === 0) {
+    activeDispatchers.delete(key);
+  }
 }
 
 export function getActiveDispatcher(key: string): ActiveDispatcherEntry | undefined {
-  return activeDispatchers.get(key);
+  const entries = activeDispatchers.get(key);
+  if (!entries || entries.size === 0) return undefined;
+  let lastAny: ActiveDispatcherEntry | undefined;
+  let lastRunning: ActiveDispatcherEntry | undefined;
+  for (const entry of entries) {
+    lastAny = entry;
+    if (!entry.isQueuedFollowup) {
+      lastRunning = entry;
+    }
+  }
+  return lastRunning ?? lastAny;
 }
 
 export function cancelActiveDispatchersForRecall(params: {
@@ -141,11 +165,17 @@ export function cancelActiveDispatchersForRecall(params: {
   messageId: string;
 }): number {
   let cancelled = 0;
-  for (const entry of activeDispatchers.values()) {
-    if (entry.accountId !== params.accountId || entry.chatId !== params.chatId) continue;
-    if (![entry.sourceMessageId, entry.rootMessageId, entry.threadId].includes(params.messageId)) continue;
-    suppressAndAbort(entry);
-    cancelled += 1;
+  for (const [key, entries] of activeDispatchers) {
+    for (const entry of [...entries]) {
+      if (entry.accountId !== params.accountId || entry.chatId !== params.chatId) continue;
+      if (![entry.sourceMessageId, entry.rootMessageId, entry.threadId].includes(params.messageId)) continue;
+      entries.delete(entry);
+      suppressAndAbort(entry);
+      cancelled += 1;
+    }
+    if (entries.size === 0) {
+      activeDispatchers.delete(key);
+    }
   }
   return cancelled;
 }

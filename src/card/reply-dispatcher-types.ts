@@ -164,6 +164,9 @@ export interface CreateFeishuReplyDispatcherParams {
  * which is not re-exported from `openclaw/plugin-sdk`. The record type
  * is compatible with spread-assignment into `dispatchReplyFromConfig`.
  */
+export const QUEUED_FOLLOWUP_STATUS_TEXT =
+  '⏳ 当前话题有前序任务执行中，已排队等待，完成后将自动开始处理…';
+
 export interface FeishuReplyDispatcherResult {
   dispatcher: ReplyDispatcher;
   replyOptions: Record<string, unknown>;
@@ -171,6 +174,12 @@ export interface FeishuReplyDispatcherResult {
   markFullyComplete: (opts?: { deliberateSilent?: boolean }) => void;
   abortCard: () => Promise<void>;
   suppressDelivery: (reason?: string) => void;
+  bindPreparedRunId?: (runId?: string, sessionKey?: string) => void;
+  enterQueuedFollowup?: (opts?: { statusText?: string }) => Promise<void>;
+  activateQueuedFollowup?: (params?: { runId?: string; sessionKey?: string }) => Promise<void>;
+  deliverQueuedFollowupPayload?: (payload: Record<string, unknown>, meta?: { kind?: string }) => Promise<void>;
+  failQueuedFollowup?: (err: unknown) => Promise<void>;
+  dropQueuedFollowup?: (noticeText: string) => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------

@@ -330,6 +330,15 @@ function bindControllerRun(controller, value, observedSessionKey) {
 function registerActiveController(controller) {
     registerControllerAlias(controller, controller.deps.sessionKey);
 }
+function detachControllerAliases(controller) {
+    for (const alias of controller.sessionAliases) {
+        const active = activeControllersByAlias.get(alias);
+        active?.delete(controller);
+        if (active?.size === 0)
+            activeControllersByAlias.delete(alias);
+    }
+    controller.sessionAliases.clear();
+}
 function unregisterActiveController(controller) {
     const expiresAt = Date.now() + CORRELATION_PENDING_TTL_MS;
     for (const alias of controller.sessionAliases) {
@@ -767,6 +776,9 @@ class StreamingCardController {
     nativeHeartbeatTimer = null;
     nativeHeartbeatInFlight = false;
     lastFlushedNativeStatus = null;
+    queuedFollowupWaiting = false;
+    queuedFollowupActivated = false;
+    queuedFollowupNoticeOnly = false;
     // ---- Injected dependencies ----
     deps;
     elapsed() {
@@ -1620,12 +1632,98 @@ class StreamingCardController {
     async onReplyStart() {
         if (this.deps.nativeProgress !== true || this.deps.progressDisplay === 'off')
             return;
+        if (this.queuedFollowupWaiting && !this.queuedFollowupActivated)
+            return;
         if (this.nativeRunStartedAt === null) {
             this.nativeRunStartedAt = Date.now();
             this.nativeLastActivityAt = this.nativeRunStartedAt;
         }
         await this.updateNativeStatus('正在处理请求…', true);
         this.scheduleNativeHeartbeat();
+    }
+    bindExplicitRunId(runId, observedSessionKey) {
+        if (this.deliverySuppressed || this.isTerminalPhase)
+            return false;
+        const normalized = normalizeCorrelationId(runId);
+        if (!normalized)
+            return false;
+        return bindControllerRun(this, normalized, observedSessionKey ?? this.deps.sessionKey);
+    }
+    async enterQueuedFollowup(opts = {}) {
+        if (this.deliverySuppressed || this.isTerminalPhase || this.queuedFollowupActivated)
+            return;
+        this.queuedFollowupWaiting = true;
+        this.stopNativeHeartbeat();
+        // Detach from session-alias routing while waiting in the followup queue so
+        // the currently running previous turn (e.g. a background continuation or
+        // another user's turn) can never hijack or bind to this queued card.
+        detachControllerAliases(this);
+        const statusText = (typeof opts?.statusText === 'string' && opts.statusText.trim())
+            ? opts.statusText.trim()
+            : reply_dispatcher_types_1.QUEUED_FOLLOWUP_STATUS_TEXT;
+        if (this.deps.nativeProgress === true && this.deps.progressDisplay !== 'off') {
+            this.nativeStatus = statusText;
+            await this.ensureCardCreated();
+            if (!this.shouldProceed('queuedFollowup.postCreate') || this.queuedFollowupActivated)
+                return;
+            if (this.lastFlushedNativeStatus !== this.buildNativeProgressText()) {
+                await this.flush.flush();
+            }
+            return;
+        }
+        await this.ensureCardCreated();
+    }
+    async activateQueuedFollowupRun(runId, observedSessionKey) {
+        if (this.deliverySuppressed || this.isTerminalPhase)
+            return;
+        const normalizedRunId = normalizeCorrelationId(runId);
+        if (this.queuedFollowupActivated && (!normalizedRunId || this.agentRunId === normalizedRunId))
+            return;
+        this.queuedFollowupWaiting = false;
+        this.queuedFollowupActivated = true;
+        const now = Date.now();
+        this.dispatchStartTime = now;
+        this.nativeRunStartedAt = now;
+        this.nativeLastActivityAt = now;
+        if (this.deps.feedback) {
+            this.deps.feedback.startedAt = now;
+        }
+        if (normalizedRunId) {
+            bindControllerRun(this, normalizedRunId, observedSessionKey ?? this.deps.sessionKey);
+        }
+        else {
+            registerActiveController(this);
+        }
+        if (this.deps.nativeProgress === true && this.deps.progressDisplay !== 'off') {
+            await this.updateNativeStatus('正在处理请求…', true);
+            this.scheduleNativeHeartbeat();
+            return;
+        }
+        await this.ensureCardCreated();
+    }
+    async finalizeQueuedFollowupNotice(noticeText) {
+        if (this.deliverySuppressed || this.isTerminalPhase)
+            return;
+        if (this.cardCreationPromise) {
+            await this.cardCreationPromise;
+        }
+        if (this.deliverySuppressed || this.isTerminalPhase)
+            return;
+        if (!this.cardKit.cardMessageId) {
+            this.suppressDelivery('queued_followup_dropped_without_card');
+            return;
+        }
+        const cleaned = (typeof noticeText === 'string' && noticeText.trim())
+            ? noticeText.trim()
+            : '当前请求未执行，请稍后重试。';
+        this.queuedFollowupWaiting = false;
+        this.queuedFollowupNoticeOnly = true;
+        this.text.completedText = cleaned;
+        this.text.accumulatedText = cleaned;
+        this.completionGuardStatus = 'accepted';
+        this.deliberateSilentReply = false;
+        this.markFullyComplete();
+        await this.onIdle();
     }
     isNativeHeartbeatRunning() {
         return this.deps.nativeProgress === true && this.deps.progressDisplay !== 'off' &&
@@ -1961,6 +2059,8 @@ class StreamingCardController {
         return text;
     }
     prepareFinalReply(options = {}) {
+        if (this.queuedFollowupNoticeOnly)
+            return;
         if (this.deps.bufferFinalUntilComplete !== true)
             return;
         const allowBackgroundHandoff = options?.allowBackgroundHandoff !== false;
@@ -2648,8 +2748,8 @@ class StreamingCardController {
                     idleEffectiveCardId ? this.cardKit.cardKitSequence + 1 : 0,
                     incomplete ? 'failed' : hasVisibleReply ? 'completed' : 'no_reply',
                 );
-                const feedbackReady = hasVisibleReply && !incomplete && !isBackgroundPending && feedbackPersisted;
-                const showToolUseInCompleteCard = isDeliberateSilent && !(idleToolUseDisplay?.steps?.length)
+                const feedbackReady = hasVisibleReply && !incomplete && !isBackgroundPending && !this.queuedFollowupNoticeOnly && feedbackPersisted;
+                const showToolUseInCompleteCard = (isDeliberateSilent || this.queuedFollowupNoticeOnly) && !(idleToolUseDisplay?.steps?.length)
                     ? false
                     : this.shouldDisplayToolUse;
                 const completeCardData = {
@@ -2995,9 +3095,10 @@ class StreamingCardController {
             try {
                 try {
                     // Step 1: Create card entity
+                    const initialNativeStatusText = this.deps.nativeProgress === true ? this.buildNativeProgressText() : undefined;
                     const cId = await (0, cardkit_1.createCardEntity)({
                         cfg: this.deps.cfg,
-                        card: (0, builder_1.buildStreamingPreAnswerCard)({ forwardFeedback: Boolean(this.deps.feedback?.config?.portal?.enabled), showToolUse: this.shouldDisplayToolUse, nativeStatusText: this.deps.nativeProgress === true ? this.buildNativeProgressText() : undefined }),
+                        card: (0, builder_1.buildStreamingPreAnswerCard)({ forwardFeedback: Boolean(this.deps.feedback?.config?.portal?.enabled), showToolUse: this.shouldDisplayToolUse, nativeStatusText: initialNativeStatusText }),
                         accountId: this.deps.accountId,
                     });
                     if (this.isStaleCreate(epoch)) {
@@ -3011,6 +3112,9 @@ class StreamingCardController {
                         this.cardKit.cardKitCardId = cId;
                         this.cardKit.originalCardKitCardId = cId;
                         this.cardKit.cardKitSequence = 1;
+                        if (initialNativeStatusText !== undefined) {
+                            this.lastFlushedNativeStatus = initialNativeStatusText;
+                        }
                         this.disposeShutdownHook = (0, shutdown_hooks_1.registerShutdownHook)(`streaming-card:${cId}`, () => this.abortCard({ isRestartShutdown: true }));
                         log.info('created CardKit entity', {
                             cardId: cId,

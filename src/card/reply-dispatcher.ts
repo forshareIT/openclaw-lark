@@ -143,38 +143,41 @@ function createFeishuReplyDispatcher(params) {
     // ---- Typing indicator (reaction-based) ----
     let typingState = null;
     let typingStopped = false;
-    const typingCallbacks = (0, channel_runtime_1.createTypingCallbacks)({
-        keepaliveIntervalMs: 0,
-        start: async () => {
-            if (shouldSkip('typing.start.precheck'))
-                return;
-            if (!replyToMessageId || typingStopped || params.skipTyping)
-                return;
-            if (typingState?.reactionId)
-                return;
-            typingState = await (0, typing_1.addTypingIndicator)({
-                cfg,
-                messageId: replyToMessageId,
-                accountId,
-            });
-            if (shouldSkip('typing.start.postcheck'))
-                return;
-            if (typingStopped && typingState) {
-                await (0, typing_1.removeTypingIndicator)({ cfg, state: typingState, accountId });
-                typingState = null;
-                log.info('removed typing indicator (raced with stop)');
-                return;
-            }
-            log.info('added typing indicator reaction');
-        },
-        stop: async () => {
-            typingStopped = true;
-            if (!typingState)
-                return;
+    const startTypingIndicator = async () => {
+        if (shouldSkip('typing.start.precheck'))
+            return;
+        if (!replyToMessageId || typingStopped || params.skipTyping)
+            return;
+        if (typingState?.reactionId)
+            return;
+        typingState = await (0, typing_1.addTypingIndicator)({
+            cfg,
+            messageId: replyToMessageId,
+            accountId,
+        });
+        if (shouldSkip('typing.start.postcheck'))
+            return;
+        if (typingStopped && typingState) {
             await (0, typing_1.removeTypingIndicator)({ cfg, state: typingState, accountId });
             typingState = null;
-            log.info('removed typing indicator reaction');
-        },
+            log.info('removed typing indicator (raced with stop)');
+            return;
+        }
+        log.info('added typing indicator reaction');
+    };
+    const stopTypingIndicator = async () => {
+        typingStopped = true;
+        if (!typingState)
+            return;
+        const current = typingState;
+        typingState = null;
+        await (0, typing_1.removeTypingIndicator)({ cfg, state: current, accountId });
+        log.info('removed typing indicator reaction');
+    };
+    const typingCallbacks = (0, channel_runtime_1.createTypingCallbacks)({
+        keepaliveIntervalMs: 0,
+        start: startTypingIndicator,
+        stop: stopTypingIndicator,
         onStartError: (err) => {
             (0, channel_feedback_1.logTypingFailure)({
                 log: (message) => log.warn(message),
@@ -200,23 +203,13 @@ function createFeishuReplyDispatcher(params) {
     let terminalIdlePromise;
     let deliveryErrorPromise = Promise.resolve();
     // ---- Build dispatcher ----
-    const { dispatcher, replyOptions, markDispatchIdle } = core.channel.reply.createReplyDispatcherWithTyping({
-        responsePrefix: prefixContext.responsePrefix,
-        responsePrefixContextProvider: prefixContext.responsePrefixContextProvider,
-        humanDelay: core.channel.reply.resolveHumanDelayConfig(cfg, agentId),
-        onReplyStart: async () => {
-            if (shouldSkip('onReplyStart'))
-                return;
-            // The card starts with the run; it does not wait for model prose.
-            await Promise.all([controller?.onReplyStart(), typingCallbacks.onReplyStart?.()]);
-        },
-        deliver: async (payload, meta) => {
-            log.debug('deliver called', {
-                textPreview: payload.text?.slice(0, 100),
-                kind: meta?.kind,
-            });
-            if (shouldSkip('deliver.entry'))
-                return;
+    const deliverPayload = async (payload, meta) => {
+        log.debug('deliver called', {
+            textPreview: payload.text?.slice(0, 100),
+            kind: meta?.kind,
+        });
+        if (shouldSkip('deliver.entry'))
+            return;
             // ---- Abort guard ----
             // Only check aborted (not isTerminalPhase) so that
             // creation_failed can still fallthrough to static delivery.
@@ -454,7 +447,18 @@ function createFeishuReplyDispatcher(params) {
             }
             if (controller && mediaFailures > 0)
                 await controller.onError(new Error('附件发送失败。'), { kind: 'final' });
+    };
+    const { dispatcher, replyOptions, markDispatchIdle } = core.channel.reply.createReplyDispatcherWithTyping({
+        responsePrefix: prefixContext.responsePrefix,
+        responsePrefixContextProvider: prefixContext.responsePrefixContextProvider,
+        humanDelay: core.channel.reply.resolveHumanDelayConfig(cfg, agentId),
+        onReplyStart: async () => {
+            if (shouldSkip('onReplyStart'))
+                return;
+            // The card starts with the run; it does not wait for model prose.
+            await Promise.all([controller?.onReplyStart(), typingCallbacks.onReplyStart?.()]);
         },
+        deliver: deliverPayload,
         onSkip: (_payload, info) => {
             if (info?.kind === 'final' && info?.reason === 'silent') {
                 controller?.noteDeliberateSilentReply('dispatcher_skip');
@@ -556,11 +560,13 @@ function createFeishuReplyDispatcher(params) {
                     await controller.onIdle();
                 }
                 typingCallbacks.onIdle?.();
+                await stopTypingIndicator().catch(() => {});
             })();
             return terminalIdlePromise;
         },
         onCleanup: async () => {
             typingCallbacks.onCleanup?.();
+            await stopTypingIndicator().catch(() => {});
         },
     });
     // ---- Abort card (delegates to controller or no-op for static) ----
@@ -570,6 +576,63 @@ function createFeishuReplyDispatcher(params) {
         dispatchFullyComplete = true;
         controller?.suppressDelivery(reason);
         void typingCallbacks.onIdle?.();
+        void stopTypingIndicator().catch(() => {});
+    };
+    const bindPreparedRunId = (runId?: string, observedSessionKey?: string) => {
+        controller?.bindExplicitRunId(runId, observedSessionKey);
+    };
+    const enterQueuedFollowup = async (opts?: { statusText?: string }) => {
+        if (shouldSkip('enterQueuedFollowup'))
+            return;
+        if (controller) {
+            await controller.enterQueuedFollowup(opts);
+        }
+    };
+    const activateQueuedFollowup = async (activateParams?: { runId?: string; sessionKey?: string }) => {
+        if (shouldSkip('activateQueuedFollowup'))
+            return;
+        typingStopped = false;
+        await Promise.all([
+            controller?.activateQueuedFollowupRun(activateParams?.runId, activateParams?.sessionKey),
+            startTypingIndicator().catch((err) => {
+                (0, channel_feedback_1.logTypingFailure)({
+                    log: (message) => log.warn(message),
+                    channel: 'feishu',
+                    action: 'start',
+                    error: err,
+                });
+            }),
+        ]);
+    };
+    const deliverQueuedFollowupPayload = async (payload: Record<string, unknown>, meta?: { kind?: string }) => {
+        await deliverPayload(payload, meta);
+    };
+    const failQueuedFollowup = async (err: unknown) => {
+        if (shouldSkip('failQueuedFollowup'))
+            return;
+        const errorObj = err instanceof Error ? err : new Error(String(err || 'Agent run failed'));
+        dispatchFullyComplete = true;
+        if (controller) {
+            await controller.onError(errorObj, { kind: 'final' });
+        }
+        else if (!staticGuard?.terminate('failQueuedFollowup', errorObj)) {
+            log.error('queued followup reply failed', { error: String(errorObj) });
+        }
+        typingCallbacks.onIdle?.();
+        await stopTypingIndicator().catch(() => {});
+    };
+    const dropQueuedFollowup = async (noticeText: string) => {
+        if (shouldSkip('dropQueuedFollowup'))
+            return;
+        dispatchFullyComplete = true;
+        if (controller) {
+            await controller.finalizeQueuedFollowupNotice(noticeText);
+        }
+        else {
+            staticAborted = true;
+        }
+        typingCallbacks.onIdle?.();
+        await stopTypingIndicator().catch(() => {});
     };
     return {
         dispatcher,
@@ -612,6 +675,12 @@ function createFeishuReplyDispatcher(params) {
         },
         abortCard,
         suppressDelivery,
+        bindPreparedRunId,
+        enterQueuedFollowup,
+        activateQueuedFollowup,
+        deliverQueuedFollowupPayload,
+        failQueuedFollowup,
+        dropQueuedFollowup,
     };
 }
 function resolveEligibleSkills(cfg, agentId, skillFilter) {

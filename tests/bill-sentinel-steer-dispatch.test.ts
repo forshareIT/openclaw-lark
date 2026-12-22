@@ -6,12 +6,16 @@ const {
   dispatchReplyFromConfigMock,
   dispatchSystemCommandMock,
   registerActiveDispatcherMock,
+  unregisterActiveDispatcherMock,
+  addReactionFeishuMock,
 } = vi.hoisted(() => ({
   buildDispatchContextMock: vi.fn(),
   createFeishuReplyDispatcherMock: vi.fn(),
   dispatchReplyFromConfigMock: vi.fn(),
   dispatchSystemCommandMock: vi.fn(),
-  registerActiveDispatcherMock: vi.fn(() => true),
+  registerActiveDispatcherMock: vi.fn((..._args: any[]) => true),
+  unregisterActiveDispatcherMock: vi.fn((..._args: any[]) => {}),
+  addReactionFeishuMock: vi.fn(async (..._args: any[]) => ({ reactionId: 'react_1' })),
 }));
 
 vi.mock('../src/messaging/inbound/dispatch-context', () => ({
@@ -47,7 +51,12 @@ vi.mock('../src/channel/chat-queue', () => ({
   registerActiveDispatcher: registerActiveDispatcherMock,
   isRecalledMessageOrTopic: vi.fn(() => false),
   threadScopedKey: vi.fn(() => 'thread-key'),
-  unregisterActiveDispatcher: vi.fn(),
+  unregisterActiveDispatcher: unregisterActiveDispatcherMock,
+}));
+
+vi.mock('../src/messaging/outbound/reactions', () => ({
+  FeishuEmoji: { GET: 'Get' },
+  addReactionFeishu: addReactionFeishuMock,
 }));
 
 vi.mock('../src/messaging/inbound/dispatch-commands', () => ({
@@ -62,6 +71,7 @@ vi.mock('../src/core/chat-info-cache', () => ({
 
 vi.mock('../src/core/targets', () => ({
   encodeFeishuRouteTarget: vi.fn(),
+  normalizeMessageId: (id?: string) => id,
 }));
 
 vi.mock('../src/messaging/outbound/send', () => ({
@@ -228,49 +238,266 @@ describe('dispatchToAgent /steer and /btw channel selection', () => {
     expect(createFeishuReplyDispatcherMock).not.toHaveBeenCalled();
   });
 
-  it.each(['followup', 'steer'] as const)(
-    'suppresses card delivery and skips markFullyComplete when normal dispatch is deferred (%s)',
-    async (mode) => {
-      const suppressDelivery = vi.fn();
-      const markFullyComplete = vi.fn();
-      const markDispatchIdle = vi.fn(async () => {});
-      createFeishuReplyDispatcherMock.mockReturnValueOnce({
-        dispatcher: { waitForIdle: vi.fn(async () => {}) },
-        replyOptions: {},
-        markDispatchIdle,
-        markFullyComplete,
-        abortCard: vi.fn(async () => {}),
-        suppressDelivery,
-      });
-      dispatchReplyFromConfigMock.mockResolvedValueOnce({
+  it('suppresses competing card delivery and adds steer ack reaction when normal dispatch is deferred (steer)', async () => {
+    const suppressDelivery = vi.fn();
+    const markFullyComplete = vi.fn();
+    const markDispatchIdle = vi.fn(async () => {});
+    const enterQueuedFollowup = vi.fn(async () => {});
+    createFeishuReplyDispatcherMock.mockReturnValueOnce({
+      dispatcher: { waitForIdle: vi.fn(async () => {}) },
+      replyOptions: {},
+      markDispatchIdle,
+      markFullyComplete,
+      abortCard: vi.fn(async () => {}),
+      suppressDelivery,
+      enterQueuedFollowup,
+      activateQueuedFollowup: vi.fn(async () => {}),
+      deliverQueuedFollowupPayload: vi.fn(async () => {}),
+    });
+    dispatchReplyFromConfigMock.mockResolvedValueOnce({
+      queuedFinal: false,
+      counts: { tool: 0, block: 0, final: 0 },
+      deferredToActiveRun: 'steer',
+    });
+
+    const dc = makeContext('babi_data.tag_object_info');
+    dc.ctx.messageId = 'om_x100b7d979777913ce87dd9f6a31773a';
+    dc.core.channel.commands.isControlCommandMessage = vi.fn(() => false);
+    buildDispatchContextMock.mockReturnValue(dc);
+
+    await dispatchToAgent({
+      ctx: dc.ctx as never,
+      mediaPayload: {},
+      account: dc.account as never,
+      accountScopedCfg: {} as never,
+      historyLimit: 0,
+      commandAuthorized: true,
+      inboundQueueLane: 'main',
+    });
+
+    expect(registerActiveDispatcherMock).toHaveBeenCalledWith(
+      'queue-key',
+      expect.objectContaining({ requesterId: 'ou_user_1' }),
+    );
+    expect(suppressDelivery).toHaveBeenCalledWith('deferred_to_active_run:steer');
+    expect(enterQueuedFollowup).not.toHaveBeenCalled();
+    expect(markFullyComplete).not.toHaveBeenCalled();
+    expect(markDispatchIdle).toHaveBeenCalledOnce();
+    expect(unregisterActiveDispatcherMock).toHaveBeenCalledOnce();
+    expect(addReactionFeishuMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messageId: 'om_x100b7d979777913ce87dd9f6a31773a',
+        emojiType: 'Get',
+      }),
+    );
+  });
+
+  it('retains streaming card ownership across queued followup wait -> activation -> final completion', async () => {
+    const suppressDelivery = vi.fn();
+    const markFullyComplete = vi.fn();
+    const markDispatchIdle = vi.fn(async () => {});
+    const waitForIdle = vi.fn(async () => {});
+    const enterQueuedFollowup = vi.fn(async () => {});
+    const activateQueuedFollowup = vi.fn(async () => {});
+    const deliverQueuedFollowupPayload = vi.fn(async () => {});
+    const dropQueuedFollowup = vi.fn(async () => {});
+
+    createFeishuReplyDispatcherMock.mockReturnValueOnce({
+      dispatcher: { waitForIdle },
+      replyOptions: {},
+      markDispatchIdle,
+      markFullyComplete,
+      abortCard: vi.fn(async () => {}),
+      suppressDelivery,
+      enterQueuedFollowup,
+      activateQueuedFollowup,
+      deliverQueuedFollowupPayload,
+      failQueuedFollowup: vi.fn(async () => {}),
+      dropQueuedFollowup,
+    });
+
+    let capturedReplyOptions: any;
+    dispatchReplyFromConfigMock.mockImplementationOnce(async ({ replyOptions }: any) => {
+      capturedReplyOptions = replyOptions;
+      return {
         queuedFinal: false,
         counts: { tool: 0, block: 0, final: 0 },
-        deferredToActiveRun: mode,
-      });
+        deferredToActiveRun: 'followup',
+      };
+    });
 
-      const dc = makeContext('babi_data.tag_object_info');
-      dc.core.channel.commands.isControlCommandMessage = vi.fn(() => false);
-      buildDispatchContextMock.mockReturnValue(dc);
+    const dc = makeContext('这个工单也没有重新编译吧？');
+    dc.core.channel.commands.isControlCommandMessage = vi.fn(() => false);
+    buildDispatchContextMock.mockReturnValue(dc);
 
-      await dispatchToAgent({
-        ctx: dc.ctx as never,
-        mediaPayload: {},
-        account: dc.account as never,
-        accountScopedCfg: {} as never,
-        historyLimit: 0,
-        commandAuthorized: true,
-        inboundQueueLane: 'main',
-      });
+    await dispatchToAgent({
+      ctx: dc.ctx as never,
+      mediaPayload: {},
+      account: dc.account as never,
+      accountScopedCfg: {} as never,
+      historyLimit: 0,
+      commandAuthorized: true,
+      inboundQueueLane: 'main',
+    });
 
-      expect(registerActiveDispatcherMock).toHaveBeenCalledWith(
-        'queue-key',
-        expect.objectContaining({ requesterId: 'ou_user_1' }),
-      );
-      expect(suppressDelivery).toHaveBeenCalledWith(`deferred_to_active_run:${mode}`);
-      expect(markFullyComplete).not.toHaveBeenCalled();
-      expect(markDispatchIdle).toHaveBeenCalledOnce();
-    },
-  );
+    // While waiting in queue: card enters queued state, NOT suppressed, NOT finalized, NOT unregistered.
+    expect(suppressDelivery).not.toHaveBeenCalled();
+    expect(enterQueuedFollowup).toHaveBeenCalledOnce();
+    expect(markFullyComplete).not.toHaveBeenCalled();
+    expect(markDispatchIdle).not.toHaveBeenCalled();
+    expect(unregisterActiveDispatcherMock).not.toHaveBeenCalled();
+    const registeredEntry = registerActiveDispatcherMock.mock.calls[0]?.[1];
+    expect(registeredEntry?.isQueuedFollowup).toBe(true);
+
+    // Core claims completion ownership for feishu so outbound sendText/background card is bypassed.
+    expect(capturedReplyOptions.onQueuedFollowupReplyBatch.ownsCompletion('feishu')).toBe(true);
+    expect(capturedReplyOptions.onQueuedFollowupReplyBatch.ownsCompletion('slack')).toBe(false);
+
+    // Previous turn finishes and core starts this queued followup run.
+    capturedReplyOptions.onPreparedAgentRunStart({ runId: 'run-followup-42' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(registeredEntry?.isQueuedFollowup).toBe(false);
+    expect(activateQueuedFollowup).toHaveBeenCalledWith({
+      runId: 'run-followup-42',
+      sessionKey: 'agent:main:feishu:direct:ou_user_1',
+    });
+
+    // Intermediate progress payload routes as block without settling.
+    await capturedReplyOptions.onQueuedFollowupReplyBatch({
+      kind: 'queued-followup',
+      runId: 'run-followup-42',
+      originatingChannel: 'feishu',
+      payloads: [{ text: '正在核查工单…' }],
+      completion: { kind: 'progress' },
+    });
+    expect(deliverQueuedFollowupPayload).toHaveBeenCalledWith({ text: '正在核查工单…' }, { kind: 'block' });
+    expect(markFullyComplete).not.toHaveBeenCalled();
+
+    // Terminal completion delivers final answer through the same streaming card and unregisters.
+    await capturedReplyOptions.onQueuedFollowupReplyBatch({
+      kind: 'queued-followup',
+      runId: 'run-followup-42',
+      originatingChannel: 'feishu',
+      payloads: [{ text: '是的，这个工单没有重新编译，仅做实例迁移重建。' }],
+      completion: { kind: 'completed' },
+    });
+    expect(deliverQueuedFollowupPayload).toHaveBeenCalledWith(
+      { text: '是的，这个工单没有重新编译，仅做实例迁移重建。' },
+      { kind: 'final' },
+    );
+    expect(markFullyComplete).toHaveBeenCalledWith();
+    expect(markDispatchIdle).toHaveBeenCalledOnce();
+    expect(unregisterActiveDispatcherMock).toHaveBeenCalledWith('queue-key', registeredEntry);
+    expect(dropQueuedFollowup).not.toHaveBeenCalled();
+  });
+
+  it('handles fast activation race, queue-cap drops, collect coalescing, failure, and recall cleanly for queued followup', async () => {
+    // 1. Fast race: onPreparedAgentRunStart fires before dispatchReplyFromConfig resolves deferred=followup.
+    const enterFast = vi.fn(async () => {});
+    const activateFast = vi.fn(async () => {});
+    createFeishuReplyDispatcherMock.mockReturnValueOnce({
+      dispatcher: { waitForIdle: vi.fn(async () => {}) },
+      replyOptions: {},
+      markDispatchIdle: vi.fn(async () => {}),
+      markFullyComplete: vi.fn(),
+      abortCard: vi.fn(async () => {}),
+      suppressDelivery: vi.fn(),
+      bindPreparedRunId: vi.fn(),
+      enterQueuedFollowup: enterFast,
+      activateQueuedFollowup: activateFast,
+      deliverQueuedFollowupPayload: vi.fn(async () => {}),
+    });
+    dispatchReplyFromConfigMock.mockImplementationOnce(async ({ replyOptions }: any) => {
+      replyOptions.onPreparedAgentRunStart({ runId: 'run-fast-1' });
+      return { queuedFinal: false, counts: { tool: 0, block: 0, final: 0 }, deferredToActiveRun: 'followup' };
+    });
+    const dcFast = makeContext('fast race');
+    dcFast.core.channel.commands.isControlCommandMessage = vi.fn(() => false);
+    buildDispatchContextMock.mockReturnValue(dcFast);
+    await dispatchToAgent({
+      ctx: dcFast.ctx as never,
+      mediaPayload: {},
+      account: dcFast.account as never,
+      accountScopedCfg: {} as never,
+      historyLimit: 0,
+      commandAuthorized: true,
+      inboundQueueLane: 'main',
+    });
+    expect(enterFast).not.toHaveBeenCalled();
+    expect(activateFast).toHaveBeenCalledWith({
+      runId: 'run-fast-1',
+      sessionKey: 'agent:main:feishu:direct:ou_user_1',
+    });
+
+    // 2. Queue-cap drop: finalizes placeholder card with drop notice and unregisters.
+    const dropMock = vi.fn(async () => {});
+    createFeishuReplyDispatcherMock.mockReturnValueOnce({
+      dispatcher: { waitForIdle: vi.fn(async () => {}) },
+      replyOptions: {},
+      markDispatchIdle: vi.fn(async () => {}),
+      markFullyComplete: vi.fn(),
+      abortCard: vi.fn(async () => {}),
+      suppressDelivery: vi.fn(),
+      enterQueuedFollowup: vi.fn(async () => {}),
+      activateQueuedFollowup: vi.fn(async () => {}),
+      deliverQueuedFollowupPayload: vi.fn(async () => {}),
+      dropQueuedFollowup: dropMock,
+    });
+    let dropOpts: any;
+    dispatchReplyFromConfigMock.mockImplementationOnce(async ({ replyOptions }: any) => {
+      dropOpts = replyOptions;
+      return { queuedFinal: false, counts: { tool: 0, block: 0, final: 0 }, deferredToActiveRun: 'followup' };
+    });
+    await dispatchToAgent({
+      ctx: dcFast.ctx as never,
+      mediaPayload: {},
+      account: dcFast.account as never,
+      accountScopedCfg: {} as never,
+      historyLimit: 0,
+      commandAuthorized: true,
+      inboundQueueLane: 'main',
+    });
+    dropOpts.onFollowupQueueDisposition('queue-cap-old');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(dropMock).toHaveBeenCalledWith(expect.stringContaining('排队消息已满'));
+
+    // 3. Failure completion routes through failQueuedFollowup and unregisters.
+    const failMock = vi.fn(async () => {});
+    createFeishuReplyDispatcherMock.mockReturnValueOnce({
+      dispatcher: { waitForIdle: vi.fn(async () => {}) },
+      replyOptions: {},
+      markDispatchIdle: vi.fn(async () => {}),
+      markFullyComplete: vi.fn(),
+      abortCard: vi.fn(async () => {}),
+      suppressDelivery: vi.fn(),
+      enterQueuedFollowup: vi.fn(async () => {}),
+      activateQueuedFollowup: vi.fn(async () => {}),
+      deliverQueuedFollowupPayload: vi.fn(async () => {}),
+      failQueuedFollowup: failMock,
+    });
+    let failOpts: any;
+    dispatchReplyFromConfigMock.mockImplementationOnce(async ({ replyOptions }: any) => {
+      failOpts = replyOptions;
+      return { queuedFinal: false, counts: { tool: 0, block: 0, final: 0 }, deferredToActiveRun: 'followup' };
+    });
+    await dispatchToAgent({
+      ctx: dcFast.ctx as never,
+      mediaPayload: {},
+      account: dcFast.account as never,
+      accountScopedCfg: {} as never,
+      historyLimit: 0,
+      commandAuthorized: true,
+      inboundQueueLane: 'main',
+    });
+    await failOpts.onQueuedFollowupReplyBatch({
+      kind: 'queued-followup',
+      runId: 'run-fail-1',
+      originatingChannel: 'feishu',
+      payloads: [],
+      completion: { kind: 'failed', error: 'upstream 502' },
+    });
+    expect(failMock).toHaveBeenCalledWith(expect.objectContaining({ message: 'upstream 502' }));
+  });
 
   it('passes deliberateSilent=true to markFullyComplete when OpenClaw reports deliberateSilentTerminalReply', async () => {
     const markFullyComplete = vi.fn();

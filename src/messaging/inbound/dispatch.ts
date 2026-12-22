@@ -20,10 +20,15 @@ import { clearHistoryEntriesIfEnabled } from 'openclaw/plugin-sdk/reply-history'
 import type { MessageContext } from '../types';
 import type { FeishuGroupConfig, LarkAccount } from '../../core/types';
 import { larkLogger } from '../../core/lark-logger';
+import * as larkTicket from '../../core/lark-ticket';
 import { ticketElapsed } from '../../core/lark-ticket';
+import { sanitizeFeishuMessageId } from '../../core/feishu-message-id';
+import { isMessageUnavailableError, runWithMessageUnavailableGuard } from '../../core/message-unavailable';
+import { FeishuEmoji, addReactionFeishu } from '../outbound/reactions';
 import { createFeishuReplyDispatcher } from '../../card/reply-dispatcher';
 import { clearBackgroundTaskCard } from '../../card/background-task-card';
 import {
+  type ActiveDispatcherEntry,
   type InboundQueueLane,
   buildQueueKey,
   isRecalledMessageOrTopic,
@@ -216,6 +221,53 @@ async function dispatchSyntheticMessage(
   dc.log(`feishu[${dc.account.accountId}]: synthetic dispatch complete (elapsed=${ticketElapsed()}ms)`);
 }
 
+const QUEUED_FOLLOWUP_DROPPED_NOTICE =
+  '当前话题排队消息已满，这条请求未被执行，请稍后重新发送。';
+const QUEUED_FOLLOWUP_COALESCED_NOTICE =
+  '该消息已与同话题后续消息合并处理，请查看最新回复卡片。';
+
+interface QueuedFollowupReplyBatch {
+  kind?: string;
+  runId?: string;
+  originatingChannel?: string;
+  payloads?: Array<Record<string, unknown>>;
+  completion?: {
+    kind?: 'progress' | 'completed' | 'failed' | 'aborted';
+    error?: string;
+    allowCanvasOnly?: boolean;
+  };
+}
+
+async function acknowledgeNormalSteerWithReaction(dc: DispatchContext, replyToMessageId?: string): Promise<void> {
+  if (isCommentTarget(dc.ctx?.chatId) || isSyntheticTarget(dc.ctx?.chatId)) {
+    return;
+  }
+  const targetMessageId =
+    sanitizeFeishuMessageId(dc.ctx?.messageId) ?? sanitizeFeishuMessageId(replyToMessageId);
+  if (!targetMessageId) {
+    return;
+  }
+  try {
+    await runWithMessageUnavailableGuard({
+      messageId: targetMessageId,
+      operation: `im.messageReaction.create(normal-steer-ack:${FeishuEmoji.GET})`,
+      fn: () =>
+        addReactionFeishu({
+          cfg: dc.accountScopedCfg,
+          messageId: targetMessageId,
+          emojiType: FeishuEmoji.GET,
+          accountId: dc.account.accountId,
+        }),
+    });
+    dc.log(`feishu[${dc.account.accountId}]: added steer ack reaction (${FeishuEmoji.GET}) on ${targetMessageId}`);
+  } catch (err) {
+    if (isMessageUnavailableError(err)) {
+      return;
+    }
+    log.warn(`failed to add normal steer ack reaction on ${targetMessageId}: ${String(err)}`);
+  }
+}
+
 async function dispatchNormalMessage(
   dc: DispatchContext,
   ctxPayload: ReturnType<typeof LarkClient.runtime.channel.reply.finalizeInboundContext>,
@@ -278,27 +330,77 @@ async function dispatchNormalMessage(
     return;
   }
 
-  const { dispatcher, replyOptions, markDispatchIdle, markFullyComplete, abortCard, suppressDelivery } =
-    createFeishuReplyDispatcher({
-      cfg: dc.accountScopedCfg,
-      agentId: dc.route.agentId,
-      chatId: dc.ctx.chatId,
-      sessionKey: effectiveSessionKey,
-      replyToMessageId: replyToMessageId ?? dc.ctx.messageId,
-      accountId: dc.account.accountId,
-      chatType: dc.ctx.chatType,
-      skipTyping,
-      replyInThread: routing.replyInThread,
-      threadId: routing.threadId,
-      sourceMessageId: dc.ctx.messageId,
-      sourceText: dc.ctx.content,
-      requesterId: dc.ctx.senderId,
-      skillFilter,
-      toolUseDisplay,
-    });
+  const {
+    dispatcher,
+    replyOptions,
+    markDispatchIdle,
+    markFullyComplete,
+    abortCard,
+    suppressDelivery,
+    bindPreparedRunId,
+    enterQueuedFollowup,
+    activateQueuedFollowup,
+    deliverQueuedFollowupPayload,
+    failQueuedFollowup,
+    dropQueuedFollowup,
+  } = createFeishuReplyDispatcher({
+    cfg: dc.accountScopedCfg,
+    agentId: dc.route.agentId,
+    chatId: dc.ctx.chatId,
+    sessionKey: effectiveSessionKey,
+    replyToMessageId: replyToMessageId ?? dc.ctx.messageId,
+    accountId: dc.account.accountId,
+    chatType: dc.ctx.chatType,
+    skipTyping,
+    replyInThread: routing.replyInThread,
+    threadId: routing.threadId,
+    sourceMessageId: dc.ctx.messageId,
+    sourceText: dc.ctx.content,
+    requesterId: dc.ctx.senderId,
+    skillFilter,
+    toolUseDisplay,
+  });
 
   let queueKey: string | undefined;
-  let activeEntry: any;
+  let activeEntry: ActiveDispatcherEntry | undefined;
+  let queuedFollowupOwned = false;
+  let queuedBatchSettled = false;
+  let followupDispositionDropped = false;
+  let preparedRunId: string | undefined;
+  let queuedActivationChain: Promise<void> = Promise.resolve();
+
+  const tryGetCurrentTicket = (): larkTicket.LarkTicket | undefined => {
+    try {
+      const fn = (larkTicket as Record<string, unknown>).getTicket;
+      return typeof fn === 'function' ? (fn as () => larkTicket.LarkTicket | undefined)() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const tryWithTicket = <T>(ticket: larkTicket.LarkTicket, fn: () => Promise<T>): Promise<T> => {
+    try {
+      const runWith = (larkTicket as Record<string, unknown>).withTicket;
+      if (typeof runWith === 'function') {
+        return Promise.resolve(
+          (runWith as (t: larkTicket.LarkTicket, cb: () => Promise<T>) => T | Promise<T>)(ticket, fn),
+        );
+      }
+    } catch {
+      // Partial test mocks may omit withTicket; fall through cleanly.
+    }
+    return fn();
+  };
+
+  const capturedTicket: larkTicket.LarkTicket = tryGetCurrentTicket() ?? {
+    messageId: dc.ctx.messageId,
+    chatId: dc.ctx.chatId,
+    accountId: dc.account.accountId,
+    startTime: Date.now(),
+    senderOpenId: dc.ctx.senderId,
+    chatType: dc.ctx.chatType,
+    threadId: routing.threadId ?? dc.ctx.threadId,
+  };
 
   // Attach the resolved bot-peer (if any) so the outbound `ensureMention`
   // backstop can guarantee an @ even when the LLM forgets. Resolved by the
@@ -308,13 +410,172 @@ async function dispatchNormalMessage(
     ? <T>(fn: () => Promise<T>): Promise<T> => runWithBotPeerContext(botPeer, fn)
     : <T>(fn: () => Promise<T>): Promise<T> => fn();
 
+  const withInboundScope = <T>(fn: () => Promise<T>): Promise<T> =>
+    tryWithTicket(capturedTicket, () => withBotPeer(fn));
+
+  const supportsQueuedFollowupOwnership =
+    typeof enterQueuedFollowup === 'function' &&
+    typeof activateQueuedFollowup === 'function' &&
+    typeof deliverQueuedFollowupPayload === 'function';
+
+  const unregisterCurrentEntry = (): void => {
+    if (queueKey && activeEntry) {
+      unregisterActiveDispatcher(queueKey, activeEntry);
+    }
+  };
+
+  const clearConsumedGroupHistory = (): void => {
+    if (dc.isGroup && historyKey && chatHistories) {
+      clearHistoryEntriesIfEnabled({
+        historyMap: chatHistories,
+        historyKey,
+        limit: historyLimit,
+      });
+    }
+  };
+
+  const abortController = new AbortController();
+
+  const scheduleQueuedActivation = (runId?: string): Promise<void> => {
+    queuedActivationChain = queuedActivationChain
+      .then(async () => {
+        if (queuedBatchSettled || followupDispositionDropped || abortController.signal.aborted) {
+          return;
+        }
+        if (activeEntry) {
+          activeEntry.isQueuedFollowup = false;
+        }
+        await withInboundScope(async () => {
+          await activateQueuedFollowup?.({ runId, sessionKey: effectiveSessionKey });
+        });
+      })
+      .catch((err) => {
+        log.warn(`failed to activate queued followup card: ${String(err)}`);
+      });
+    return queuedActivationChain;
+  };
+
+  const onPreparedAgentRunStart = (info?: { runId?: string }): void => {
+    const startedRunId = typeof info?.runId === 'string' && info.runId.trim() ? info.runId.trim() : undefined;
+    if (startedRunId) {
+      preparedRunId = startedRunId;
+    }
+    if (queuedFollowupOwned) {
+      void scheduleQueuedActivation(startedRunId);
+      return;
+    }
+    if (startedRunId) {
+      bindPreparedRunId?.(startedRunId, effectiveSessionKey);
+    }
+  };
+
+  const onFollowupQueueDisposition = (reason?: string): void => {
+    if (queuedBatchSettled) return;
+    followupDispositionDropped = true;
+    queuedBatchSettled = true;
+    unregisterCurrentEntry();
+    log.warn(`queued followup dropped by core queue policy (reason=${reason ?? 'unknown'})`);
+    dc.log(`feishu[${dc.account.accountId}]: queued followup dropped (reason=${reason ?? 'unknown'})`);
+    void withInboundScope(async () => {
+      if (typeof dropQueuedFollowup === 'function') {
+        await dropQueuedFollowup(QUEUED_FOLLOWUP_DROPPED_NOTICE);
+      } else {
+        suppressDelivery(`followup_queue_dropped:${reason ?? 'unknown'}`);
+      }
+    }).catch((err) => {
+      log.warn(`failed to finalize dropped queued followup card: ${String(err)}`);
+    });
+  };
+
+  const onQueuedFollowupReplyBatch = supportsQueuedFollowupOwnership
+    ? Object.assign(
+        async (batch: QueuedFollowupReplyBatch): Promise<void> => {
+          const completionKind = batch?.completion?.kind ?? 'completed';
+          const payloads = Array.isArray(batch?.payloads) ? batch.payloads : [];
+
+          if (completionKind === 'progress') {
+            if (queuedBatchSettled || abortController.signal.aborted) return;
+            await withInboundScope(async () => {
+              if (!preparedRunId && batch?.runId) {
+                preparedRunId = batch.runId;
+                await scheduleQueuedActivation(batch.runId);
+              } else {
+                await queuedActivationChain;
+              }
+              for (const payload of payloads) {
+                await deliverQueuedFollowupPayload(payload, { kind: 'block' });
+              }
+            });
+            return;
+          }
+
+          if (queuedBatchSettled) return;
+          queuedBatchSettled = true;
+          try {
+            await queuedActivationChain;
+            if (abortController.signal.aborted) {
+              suppressDelivery('source_message_recalled');
+              return;
+            }
+            await withInboundScope(async () => {
+              if (completionKind === 'aborted') {
+                await abortCard();
+                return;
+              }
+              if (completionKind === 'failed') {
+                const err = new Error(batch?.completion?.error || '本轮处理失败，请重试。');
+                if (typeof failQueuedFollowup === 'function') {
+                  await failQueuedFollowup(err);
+                } else {
+                  suppressDelivery('queued_followup_failed');
+                }
+                return;
+              }
+              // Coalesced earlier source in `collect` mode: never ran its own
+              // turn and receives empty payloads when the combined turn settles.
+              if (payloads.length === 0 && !preparedRunId) {
+                if (typeof dropQueuedFollowup === 'function') {
+                  await dropQueuedFollowup(QUEUED_FOLLOWUP_COALESCED_NOTICE);
+                } else {
+                  suppressDelivery('queued_followup_coalesced');
+                }
+                return;
+              }
+              for (const payload of payloads) {
+                await deliverQueuedFollowupPayload(payload, { kind: 'final' });
+              }
+              const deliberateSilent = payloads.length === 0;
+              if (deliberateSilent) {
+                markFullyComplete({ deliberateSilent: true });
+              } else {
+                markFullyComplete();
+              }
+              await dispatcher.waitForIdle();
+              await markDispatchIdle();
+              clearConsumedGroupHistory();
+              dc.log(
+                `feishu[${dc.account.accountId}]: queued followup dispatch complete (replies=${payloads.length}, runId=${batch?.runId ?? preparedRunId ?? '-'})`,
+              );
+              log.info(
+                `queued followup dispatch complete (replies=${payloads.length}, runId=${batch?.runId ?? preparedRunId ?? '-'})`,
+              );
+            });
+          } finally {
+            unregisterCurrentEntry();
+          }
+        },
+        {
+          ownsCompletion: (channel?: string) => (channel ?? '').trim().toLowerCase() === 'feishu',
+        },
+      )
+    : undefined;
+
   try {
     await withBotPeer(() =>
       dc.core.channel.reply.withReplyDispatcher({
         dispatcher,
         run: async () => {
           try {
-            const abortController = new AbortController();
             queueKey = buildQueueKey(dc.account.accountId, dc.ctx.chatId, dc.ctx.threadId);
             activeEntry = {
               accountId: dc.account.accountId,
@@ -323,6 +584,7 @@ async function dispatchNormalMessage(
               rootMessageId: dc.ctx.rootId,
               threadId: dc.ctx.threadId,
               requesterId: dc.ctx.senderId,
+              isQueuedFollowup: false,
               abortCard,
               abortController,
               suppressDelivery,
@@ -345,8 +607,15 @@ async function dispatchNormalMessage(
                 replyOptions: {
                   ...replyOptions,
                   abortSignal: abortController.signal,
+                  onPreparedAgentRunStart,
+                  ...(supportsQueuedFollowupOwnership
+                    ? {
+                        onFollowupQueueDisposition,
+                        onQueuedFollowupReplyBatch,
+                      }
+                    : {}),
                   ...(skillFilter ? { skillFilter } : {}),
-                },
+                } as Record<string, unknown>,
               }),
             );
             const { queuedFinal, counts } = dispatchResult;
@@ -354,12 +623,36 @@ async function dispatchNormalMessage(
               ?.deferredToActiveRun;
 
             if (deferredToActiveRun && !queuedFinal && counts.final === 0) {
-              // Core absorbed this turn into an active run (`steer`) or its
-              // post-run follow-up queue (`followup`); this dispatcher will
-              // never receive a final reply. Suppress delivery immediately so
-              // any in-flight card creation bails out on stale createEpoch and
-              // onIdle never emits a bogus empty-reply error card.
+              if (deferredToActiveRun === 'followup' && supportsQueuedFollowupOwnership) {
+                if (followupDispositionDropped || queuedBatchSettled || abortController.signal.aborted) {
+                  dc.log(
+                    `feishu[${dc.account.accountId}]: deferred followup already settled before return (aborted=${abortController.signal.aborted}, dropped=${followupDispositionDropped})`,
+                  );
+                  return;
+                }
+                queuedFollowupOwned = true;
+                if (preparedRunId) {
+                  await scheduleQueuedActivation(preparedRunId);
+                } else {
+                  activeEntry.isQueuedFollowup = true;
+                  await enterQueuedFollowup();
+                }
+                dc.log(
+                  `feishu[${dc.account.accountId}]: dispatch queued as followup with live card ownership (preparedRunId=${preparedRunId ?? '-'}, replies=${counts.final})`,
+                );
+                log.info(
+                  `dispatch queued as followup with live card ownership (elapsed=${ticketElapsed()}ms)`,
+                );
+                return;
+              }
+              // Core absorbed this turn into an active run (`steer`) — or this
+              // dispatcher lacks queued-followup ownership hooks. Suppress this
+              // competing card immediately so onIdle never emits an empty-reply
+              // error card.
               suppressDelivery(`deferred_to_active_run:${deferredToActiveRun}`);
+              if (deferredToActiveRun === 'steer') {
+                await acknowledgeNormalSteerWithReaction(dc, replyToMessageId);
+              }
               dc.log(
                 `feishu[${dc.account.accountId}]: dispatch deferred to active run (mode=${deferredToActiveRun}, replies=${counts.final})`,
               );
@@ -381,27 +674,23 @@ async function dispatchNormalMessage(
               markFullyComplete();
             }
 
-            if (dc.isGroup && historyKey && chatHistories) {
-              clearHistoryEntriesIfEnabled({
-                historyMap: chatHistories,
-                historyKey,
-                limit: historyLimit,
-              });
-            }
+            clearConsumedGroupHistory();
 
             dc.log(`feishu[${dc.account.accountId}]: dispatch complete (queuedFinal=${queuedFinal}, replies=${counts.final})`);
             log.info(`dispatch complete (replies=${counts.final}, elapsed=${ticketElapsed()}ms)`);
           } finally {
-            // Drain deliveries and terminal card work before releasing the core lease.
-            await dispatcher.waitForIdle();
-            await markDispatchIdle();
+            if (!queuedFollowupOwned) {
+              // Drain deliveries and terminal card work before releasing the core lease.
+              await dispatcher.waitForIdle();
+              await markDispatchIdle();
+            }
           }
         },
       }),
     );
   } finally {
-    if (queueKey && activeEntry) {
-      unregisterActiveDispatcher(queueKey, activeEntry);
+    if (!queuedFollowupOwned) {
+      unregisterCurrentEntry();
     }
   }
 }
